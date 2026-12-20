@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>АКАКИЙ // CORE 2.5</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="radar-backdrop" aria-hidden="true"></div>
+
+  <div class="hud-shell">
+    <!-- ТОП-БАР STARK HUD -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-emblem" aria-hidden="true">
+          <svg viewBox="0 0 40 40" width="36" height="36">
+            <polygon points="20,2 36,11 36,29 20,38 4,29 4,11" fill="rgba(0,229,255,0.08)" stroke="var(--cyan)" stroke-width="1.8"/>
+            <polygon points="20,8 30,14 30,26 20,32 10,26 10,14" fill="none" stroke="var(--ice)" stroke-width="1.3" opacity="0.9"/>
+            <circle cx="20" cy="20" r="4.5" fill="var(--cyan)"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">АКАКИЙ <span class="brand-sep">//</span> <span class="cyan-txt">CORE 2.5</span></span>
+          <span class="status-line" id="top-status-text">● СИСТЕМА ГОТОВА</span>
+        </div>
+      </div>
+
+      <div class="telemetry-bar">
+        <button class="hud-pill" id="chip-llm" type="button" title="Открыть настройки LLM">
+          <span class="pill-dot cyan"></span>
+          <span id="chip-llm-label">QWEN3:8B</span>
+        </button>
+        <div class="hud-pill" id="chip-comfy">
+          <span class="pill-dot muted" id="chip-comfy-dot"></span>
+          <span id="chip-comfy-label">COMFYUI</span>
+        </div>
+        <button class="hud-pill" id="chip-voice" type="button" title="Включить/выключить голос">
+          <span class="pill-dot muted" id="chip-voice-dot"></span>
+          <span id="chip-voice-label">ГОЛОС: ВЫКЛ</span>
+        </button>
+        <div class="hud-pill pomo-pill" id="pomodoro-box" title="Клик: Старт / Пауза">
+          <span class="pill-dot cyan" id="pomo-dot"></span>
+          <span id="pomo-mode-lbl">POMODORO</span>
+          <strong id="pomo-time">25:00</strong>
+          <button type="button" id="pomo-toggle" class="pomo-mini" aria-label="Старт или пауза таймера">▶</button>
+          <button type="button" id="pomo-mode" class="pomo-mini" title="Фокус 25м / Перерыв 5м" aria-label="Сменить режим Pomodoro">↻</button>
+        </div>
+        <button class="hud-pill danger" id="btn-power-off" type="button" title="Выгрузить модели из VRAM">
+          <span>⏻ VRAM</span>
+        </button>
+        <time class="hud-clock" id="hud-clock">00:00:00</time>
+      </div>
+    </header>
+
+    <!-- ЦЕНТРАЛЬНАЯ ОБЛАСТЬ -->
+    <div class="hud-body">
+      <!-- ЛЕВЫЙ РЕЙЛ НАВИГАЦИИ -->
+      <nav class="sidebar" aria-label="Навигация">
+        <button class="nav-btn active" data-view="home" type="button">
+          <svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"/></svg>
+          <span>Главная</span>
+        </button>
+        <button class="nav-btn" data-view="chat" type="button">
+          <svg viewBox="0 0 24 24"><path d="M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H8l-4 4V6a1 1 0 0 1 1-1z"/></svg>
+          <span>Чат</span>
+        </button>
+        <button class="nav-btn" data-view="tasks" type="button">
+          <svg viewBox="0 0 24 24"><path d="M9 11l3 3 8-8M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-6M4 12V5a1 1 0 0 1 1-1h9"/></svg>
+          <span>Задачи</span>
+        </button>
+        <button class="nav-btn" data-view="reminders" type="button">
+          <svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <span>Напом.</span>
+        </button>
+        <button class="nav-btn" data-view="notes" type="button">
+          <svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6zM15 3v4h4M9 13h6M9 17h6"/></svg>
+          <span>Заметки</span>
+        </button>
+        <button class="nav-btn" data-view="lists" type="button">
+          <svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+          <span>Списки</span>
+        </button>
+        <button class="nav-btn" data-view="memory" type="button">
+          <svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-5 9.3V17h10v-4.7A6 6 0 0 0 12 3zM9 21h6"/></svg>
+          <span>Память</span>
+        </button>
+        <button class="nav-btn" data-view="settings" type="button">
+          <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-2 3.46-.08-.03a1.65 1.65 0 0 0-1.82.33l-.06.06h-4l-.06-.06a1.65 1.65 0 0 0-1.82-.33l-.08.03-2-3.46.06-.06A1.65 1.65 0 0 0 4.6 15v-6a1.65 1.65 0 0 0-.33-1.82l-.06-.06 2-3.46.08.03a1.65 1.65 0 0 0 1.82-.33l.06-.06h4l.06.06a1.65 1.65 0 0 0 1.82.33l.08-.03 2 3.46-.06.06A1.65 1.65 0 0 0 19.4 9z"/></svg>
+          <span>Настр.</span>
+        </button>
+      </nav>
+
+      <!-- РАБОЧЕЕ ПРОСТРАНСТВО -->
+      <main class="workspace scroller">
+        <!-- 1. ГЛАВНАЯ (CLASSIC STARK HUD — HOLO CYAN) -->
+        <section class="view active" id="view-home">
+          <div class="stark-grid">
+            <!-- Левая колонка -->
+            <div class="stark-col">
+              <article class="hud-panel">
+                <div class="panel-head">
+                  <h2>ЗАДАЧИ ДНЯ</h2>
+                  <button class="mini-link" data-jump="tasks" type="button">ВСЕ →</button>
+                </div>
+                <div id="home-tasks" class="panel-list"></div>
+              </article>
+
+              <article class="hud-panel">
+                <div class="panel-head">
+                  <h2>НАПОМИНАНИЯ</h2>
+                  <button class="mini-link" data-jump="reminders" type="button">ВСЕ →</button>
+                </div>
+                <div id="home-reminders" class="panel-list"></div>
+              </article>
+            </div>
+
+            <!-- Центральный голографический реактор -->
+            <div class="stark-center">
+              <div class="core-stage">
+                <canvas id="hud-core" width="540" height="540"></canvas>
+                <div class="core-callout" aria-hidden="true">
+                  <span class="callout-line"></span>
+                  <div class="callout-box">
+                    <span class="callout-title" id="core-callout-title">NEURAL CORE // ACTIVE</span>
+                    <span class="callout-sub" id="core-callout-sub">SYNC: 98.4% • ГОТОВ</span>
+                  </div>
+                </div>
+                <div class="core-overlay">
+                  <span class="core-state-badge" id="core-state-label">ГОТОВ</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Правая колонка -->
+            <div class="stark-col">
+              <article class="hud-panel">
+                <div class="panel-head">
+                  <h2>ТЕЛЕМЕТРИЯ</h2>
+                  <span class="panel-tag" id="top-gpu-temp">GPU --°C</span>
+                </div>
+                <div class="gauges-row">
+                  <div class="gauge-card">
+                    <svg class="gauge-svg" viewBox="0 0 84 84">
+                      <circle class="g-track" cx="42" cy="42" r="34"/>
+                      <circle class="g-arc" id="ring-cpu" cx="42" cy="42" r="34"/>
+                    </svg>
+                    <div class="gauge-center">
+                      <span class="gauge-lbl">CPU</span>
+                      <strong id="val-cpu">0%</strong>
+                    </div>
+                  </div>
+                  <div class="gauge-card">
+                    <svg class="gauge-svg" viewBox="0 0 84 84">
+                      <circle class="g-track" cx="42" cy="42" r="34"/>
+                      <circle class="g-arc ice" id="ring-ram" cx="42" cy="42" r="34"/>
+                    </svg>
+                    <div class="gauge-center">
+                      <span class="gauge-lbl">RAM</span>
+                      <strong id="val-ram">0%</strong>
+                    </div>
+                  </div>
+                  <div class="gauge-card">
+                    <svg class="gauge-svg" viewBox="0 0 84 84">
+                      <circle class="g-track" cx="42" cy="42" r="34"/>
+                      <circle class="g-arc" id="ring-vram" cx="42" cy="42" r="34"/>
+                    </svg>
+                    <div class="gauge-center">
+                      <span class="gauge-lbl">VRAM</span>
+                      <strong id="val-vram" class="gauge-val-sm">0/0G</strong>
+                    </div>
+                  </div>
+                </div>
+              </article>
+
+              <article class="hud-panel">
+                <div class="panel-head">
+                  <h2>АКТИВНОСТЬ СУБАГЕНТОВ</h2>
+                  <span class="panel-tag" id="agents-online-tag">6 В СЕТИ</span>
+                </div>
+                <div id="home-agents" class="agents-pills-grid"></div>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. ЧАТ И СИСТЕМНЫЙ ЛОГ -->
+        <section class="view" id="view-chat">
+          <div class="chat-layout">
+            <article class="hud-panel chat-main">
+              <div class="panel-head">
+                <h2>ДИАЛОГ С АКАКИЕМ</h2>
+                <button class="hud-btn-sm" id="btn-clear-chat" type="button">Очистить</button>
+              </div>
+              <div id="chat-feed" class="chat-feed scroller"></div>
+              <div id="chat-chips" class="chat-chips"></div>
+            </article>
+            <article class="hud-panel chat-log-panel">
+              <div class="panel-head">
+                <h2>СИСТЕМНЫЙ ЛОГ</h2>
+                <span class="panel-tag">TRACE</span>
+              </div>
+              <div id="log-feed" class="log-feed scroller"></div>
+            </article>
+          </div>
+        </section>
+
+        <!-- 3. ЗАДАЧИ -->
+        <section class="view" id="view-tasks">
+          <article class="hud-panel full-panel">
+            <div class="panel-head">
+              <h2>ЗАДАЧИ И ДЕЛА</h2>
+              <button class="hud-btn-sm danger" id="btn-clear-tasks" type="button">Удалить все</button>
+            </div>
+            <form class="inline-form" id="form-task">
+              <input type="text" id="inp-task" placeholder="Новая задача..." />
+              <button class="hud-btn" type="submit">+ Добавить</button>
+            </form>
+            <div id="tasks-list" class="panel-list scroller"></div>
+          </article>
+        </section>
+
+        <!-- 4. НАПОМИНАНИЯ -->
+        <section class="view" id="view-reminders">
+          <article class="hud-panel full-panel">
+            <div class="panel-head">
+              <h2>НАПОМИНАНИЯ</h2>
+              <button class="hud-btn-sm danger" id="btn-clear-reminders" type="button">Удалить все</button>
+            </div>
+            <form class="inline-form" id="form-reminder">
+              <input type="text" id="inp-rem-text" placeholder="О чём напомнить..." />
+              <input type="text" id="inp-rem-time" placeholder="Когда (напр. через 30 минут, завтра в 10:00)" />
+              <button class="hud-btn" type="submit">+ Создать</button>
+            </form>
+            <div id="reminders-list" class="panel-list scroller"></div>
+          </article>
+        </section>
+
+        <!-- 5. ЗАМЕТКИ И РАСХОДЫ -->
+        <section class="view" id="view-notes">
+          <article class="hud-panel full-panel">
+            <div class="panel-head">
+              <h2>ЗАМЕТКИ И РАСХОДЫ</h2>
+              <button class="hud-btn-sm danger" id="btn-clear-notes" type="button">Удалить все заметки</button>
+            </div>
+            <form class="inline-form" id="form-note">
+              <input type="text" id="inp-note-title" placeholder="Заголовок..." />
+              <input type="text" id="inp-note-body" placeholder="Текст заметки..." />
+              <button class="hud-btn" type="submit">+ Заметка</button>
+            </form>
+            <div id="notes-list" class="panel-list scroller"></div>
+            <div class="sub-divider"></div>
+            <div class="panel-head"><h2>УЧЁТ РАСХОДОВ</h2><strong class="amber-txt" id="expenses-total">0 ₽</strong></div>
+            <form class="inline-form" id="form-expense">
+              <input type="number" id="inp-exp-amount" step="0.01" placeholder="Сумма ₽" />
+              <input type="text" id="inp-exp-cat" placeholder="Категория (еда, транспорт...)" />
+              <input type="text" id="inp-exp-desc" placeholder="Описание" />
+              <button class="hud-btn" type="submit">+ Расход</button>
+            </form>
+            <div id="expenses-list" class="panel-list scroller"></div>
+          </article>
+        </section>
+
+        <!-- 6. СПИСКИ -->
+        <section class="view" id="view-lists">
+          <article class="hud-panel full-panel">
+            <div class="panel-head">
+              <h2>СПИСКИ</h2>
+              <button class="hud-btn-sm danger" id="btn-clear-lists" type="button">Удалить все</button>
+            </div>
+            <form class="inline-form" id="form-list">
+              <input type="text" id="inp-list-name" placeholder="Название нового списка..." />
+              <button class="hud-btn" type="submit">+ Список</button>
+            </form>
+            <div id="lists-grid" class="lists-grid scroller"></div>
+          </article>
+        </section>
+
+        <!-- 7. ПАМЯТЬ -->
+        <section class="view" id="view-memory">
+          <article class="hud-panel full-panel">
+            <div class="panel-head"><h2>ДОЛГОВРЕМЕННАЯ ПАМЯТЬ</h2></div>
+            <form class="inline-form" id="form-memory">
+              <input type="text" id="inp-memory" placeholder="Что запомнить об Акакии или пользователе..." />
+              <button class="hud-btn" type="submit">+ Запомнить</button>
+            </form>
+            <div id="memory-list" class="panel-list scroller"></div>
+          </article>
+        </section>
+
+        <!-- 8. НАСТРОЙКИ (ЕДИНЫЙ ЦЕНТР LLM) -->
+        <section class="view" id="view-settings">
+          <div class="settings-grid">
+            <article class="hud-panel">
+              <div class="panel-head">
+                <h2>ЕДИНЫЙ ЦЕНТР НАСТРОЙКИ LLM</h2>
+                <span class="panel-tag">OLLAMA + CLOUD</span>
+              </div>
+
+              <div class="llm-status-banner" id="llm-active-banner">
+                <span class="pill-dot cyan" id="llm-banner-dot"></span>
+                <span id="llm-banner-text">Активный контур: local_only • Ollama: qwen3:8b</span>
+              </div>
+
+              <form class="settings-form" id="form-settings">
+                <input type="hidden" id="set-llm-mode" value="local_only" />
+
+                <!-- ШАГ 1: РЕЖИМ РАБОТЫ -->
+                <div class="settings-section">
+                  <div class="section-head">
+                    <h3>1. РЕЖИМ МАРШРУТИЗАЦИИ</h3>
+                    <span class="section-hint">Применяется сразу без перезапуска</span>
+                  </div>
+                  <div class="mode-cards-grid" role="group" aria-label="Режим маршрутизации LLM">
+                    <button type="button" class="mode-card active" data-mode="local_only" aria-pressed="true">
+                      <strong>Локально</strong>
+                      <span>Только Ollama (полная приватность)</span>
+                    </button>
+                    <button type="button" class="mode-card" data-mode="smart_hybrid" aria-pressed="false">
+                      <strong>Умный гибрид</strong>
+                      <span>Код и файлы локально, сложное — в облако</span>
+                    </button>
+                    <button type="button" class="mode-card" data-mode="cloud_with_fallback" aria-pressed="false">
+                      <strong>Облако + резерв</strong>
+                      <span>Облачный API, при сбое откат на Ollama</span>
+                    </button>
+                    <button type="button" class="mode-card" data-mode="cloud_only" aria-pressed="false">
+                      <strong>Только облако</strong>
+                      <span>Без запуска Ollama (экономия VRAM)</span>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- ШАГ 2: ЛОКАЛЬНЫЕ МОДЕЛИ OLLAMA -->
+                <div class="settings-section" id="section-ollama">
+                  <div class="section-head">
+                    <h3>2. ЛОКАЛЬНЫЕ МОДЕЛИ (OLLAMA)</h3>
+                    <span class="status-chip-inline muted" id="ollama-status-pill">не проверялось</span>
+                  </div>
+                  <datalist id="ollama-models-list"></datalist>
+                  <div class="two-col-fields">
+                    <label>Основная LLM-модель
+                      <input type="text" id="set-local-model" list="ollama-models-list" placeholder="qwen3:8b" />
+                    </label>
+                    <label>Vision-модель (картинки / скриншоты)
+                      <input type="text" id="set-vision-model" list="ollama-models-list" placeholder="qwen3-vl:4b" />
+                    </label>
+                  </div>
+                  <div class="btn-row">
+                    <button class="hud-btn-sm" type="button" id="btn-ollama-refresh">↻ Обновить список</button>
+                    <button class="hud-btn-sm" type="button" id="btn-ollama-test">Проверить Ollama</button>
+                  </div>
+                </div>
+
+                <!-- ШАГ 3: ОБЛАЧНЫЙ API (OPENAI-СОВМЕСТИМЫЙ) -->
+                <div class="settings-section" id="section-cloud">
+                  <div class="section-head">
+                    <h3>3. ОБЛАЧНЫЙ API (OPENAI-СОВМЕСТИМЫЙ)</h3>
+                    <span class="key-badge" id="key-status-badge">Ключ не задан</span>
+                  </div>
+                  <div class="preset-row" role="group" aria-label="Пресеты провайдеров">
+                    <button type="button" class="preset-btn" data-preset="openrouter">OpenRouter</button>
+                    <button type="button" class="preset-btn" data-preset="deepseek">DeepSeek</button>
+                    <button type="button" class="preset-btn" data-preset="groq">Groq</button>
+                    <button type="button" class="preset-btn" data-preset="openai">OpenAI</button>
+                    <button type="button" class="preset-btn" data-preset="lmstudio">LM Studio</button>
+                  </div>
+                  <div class="two-col-fields">
+                    <label>Provider Base URL (HTTPS или localhost)
+                      <input type="url" id="set-cloud-url" placeholder="https://openrouter.ai/api/v1" />
+                    </label>
+                    <label>Cloud Model Name
+                      <input type="text" id="set-cloud-model" placeholder="deepseek/deepseek-chat" />
+                    </label>
+                  </div>
+                  <label>API-ключ (шифруется в Windows DPAPI)
+                    <div class="field-row-inline">
+                      <input type="password" id="set-cloud-key" autocomplete="off" placeholder="Оставьте пустым, чтобы не менять" />
+                      <button class="hud-btn-sm danger" type="button" id="btn-delete-cloud-key">Удалить ключ</button>
+                    </div>
+                  </label>
+                  <div class="btn-row">
+                    <button class="hud-btn-sm" type="button" id="btn-test-cloud">Проверить облако</button>
+                  </div>
+                </div>
+
+                <!-- ШАГ 4: ГОЛОС (TTS) -->
+                <div class="settings-section" id="section-tts">
+                  <div class="section-head">
+                    <h3>4. ГОЛОС (TTS)</h3>
+                    <span class="status-chip-inline ok" id="tts-engine-pill">Edge TTS</span>
+                  </div>
+                  <div class="two-col-fields">
+                    <label>Голосовой движок
+                      <select id="set-tts-engine">
+                        <option value="edge_tts">Edge TTS (живой облачный, 0 МБ VRAM)</option>
+                        <option value="silero">Silero v4 (офлайн CPU, 48 кГц)</option>
+                        <option value="custom_clone">Свой голос (слот Qwen3-TTS / .wav)</option>
+                        <option value="sapi">Windows SAPI (системный резерв)</option>
+                      </select>
+                    </label>
+                    <label>Диктор / голос
+                      <select id="set-tts-voice"></select>
+                    </label>
+                  </div>
+                  <div class="two-col-fields">
+                    <label>Скорость речи
+                      <select id="set-tts-rate">
+                        <option value="-20%">Медленно (-20%)</option>
+                        <option value="-10%">Спокойно (-10%)</option>
+                        <option value="+0%">Обычно (0%)</option>
+                        <option value="+10%">Бодрее (+10%)</option>
+                        <option value="+20%">Быстро (+20%)</option>
+                      </select>
+                    </label>
+                    <label>Высота / тембр (Edge TTS)
+                      <select id="set-tts-pitch">
+                        <option value="-12Hz">Глубокий бас (-12Hz)</option>
+                        <option value="-6Hz">Ниже среднего (-6Hz)</option>
+                        <option value="+0Hz">Естественный (0Hz)</option>
+                        <option value="+6Hz">Выше (+6Hz)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="clone-slot-box">
+                    <div class="clone-slot-head">
+                      <span>Образец своего голоса (5–15 сек речи без шума, слот под Qwen3-TTS)</span>
+                      <span class="key-badge missing" id="tts-sample-badge">не загружен</span>
+                    </div>
+                    <div class="field-row-inline">
+                      <input type="file" id="inp-tts-sample" accept=".wav,.mp3,.ogg" />
+                      <input type="text" id="set-tts-ref-text" placeholder="Текст из образца (опционально)" />
+                    </div>
+                    <input type="hidden" id="set-tts-ref-audio" value="" />
+                  </div>
+                  <div class="btn-row">
+                    <button class="hud-btn-sm" type="button" id="btn-tts-preview">▶ Прослушать</button>
+                    <button class="hud-btn-sm danger" type="button" id="btn-tts-stop">■ Стоп</button>
+                  </div>
+                </div>
+
+                <!-- ШАГ 5: ПРИВАТНОСТЬ И УВЕДОМЛЕНИЯ -->
+                <div class="settings-section">
+                  <div class="section-head">
+                    <h3>5. ПРИВАТНОСТЬ И СИСТЕМА</h3>
+                  </div>
+                  <label class="chk-row"><input type="checkbox" id="set-cloud-mem" /> Передавать долговременную память в облачный LLM</label>
+                  <label class="chk-row"><input type="checkbox" id="set-cloud-files" /> Разрешить чтение локальных файлов/буфера в облачный LLM</label>
+                  <label class="chk-row"><input type="checkbox" id="set-net-tools" /> Разрешить сетевые инструменты ResearchAgent (Википедия, погода, ЦБ РФ)</label>
+                  <label class="chk-row"><input type="checkbox" id="set-sound" /> Звук уведомлений</label>
+                  <label class="chk-row"><input type="checkbox" id="set-tts" /> Озвучивание напоминаний (TTS)</label>
+                </div>
+
+                <div class="btn-row settings-actions">
+                  <button class="hud-btn primary" type="submit">Сохранить и применить</button>
+                </div>
+              </form>
+            </article>
+
+            <article class="hud-panel">
+              <div class="panel-head"><h2>ДИАГНОСТИКА И ПОДСКАЗКИ</h2></div>
+              <p class="muted-note">Секреты шифруются средствами Windows DPAPI в <code>data/secrets.bin</code> и никогда не записываются в <code>settings.json</code>.</p>
+              <div class="panel-sub-block">
+                <h3>БЫСТРАЯ НАСТРОЙКА</h3>
+                <ol class="guide-steps">
+                  <li>Выберите режим работы (<code>Локально</code>, <code>Умный гибрид</code>, <code>Облако + резерв</code> или <code>Только облако</code>).</li>
+                  <li>Для Ollama нажмите <code>↻ Обновить список</code> и выберите установленную модель из выпадающих подсказок.</li>
+                  <li>Для облака нажмите пресет (например, <code>OpenRouter</code> или <code>DeepSeek</code>), вставьте ключ и нажмите <code>Проверить облако</code>.</li>
+                  <li>Нажмите <code>Сохранить и применить</code> — ядро переключится на лету.</li>
+                </ol>
+              </div>
+              <div class="btn-row" style="margin-top:16px">
+                <button class="hud-btn" type="button" id="btn-validate-project">Запустить validate_project()</button>
+                <button class="hud-btn danger" type="button" id="btn-settings-vram">Выгрузить VRAM</button>
+              </div>
+              <div class="panel-sub-block">
+                <h3>ГОРЯЧИЕ КЛАВИШИ HUD</h3>
+                <ul class="shortcuts-list">
+                  <li><kbd>Ctrl+K</kbd> Палитра быстрого поиска и переходов</li>
+                  <li><kbd>/</kbd> Слэш-команды в строке ввода</li>
+                  <li><kbd>Ctrl+V</kbd> Вставка скриншота/фото из буфера обмена</li>
+                  <li><kbd>Esc</kbd> Закрыть меню или диалог</li>
+                </ul>
+              </div>
+            </article>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- НИЖНИЙ COMMAND BAR -->
+    <footer class="command-bar-wrap">
+      <div id="slash-popup" class="slash-popup" hidden></div>
+      <div class="command-bar">
+        <span class="cmd-spark cyan-txt">✦</span>
+        <input id="cmd-input" type="text" placeholder="Введите команду, / для слэш-меню или Ctrl+K..." autocomplete="off" />
+        <div id="attached-img-badge" class="attach-badge" hidden>
+          <span id="attached-img-name">фото</span>
+          <button type="button" id="attached-img-clear" aria-label="Убрать изображение">×</button>
+        </div>
+        <button class="mic-orb" id="btn-mic" type="button" title="Голосовой ввод">
+          <svg viewBox="0 0 24 24" width="20" height="20">
+            <path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3z"/>
+            <path d="M19 11a7 7 0 0 1-14 0M12 18v3M8 21h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <button class="send-btn" id="btn-send" type="button" title="Отправить">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ТОСТЫ И НАПОМИНАНИЯ -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <!-- ПАЛИТРА КОМАНД CTRL+K (нативный dialog) -->
+  <dialog id="palette-dialog" class="hud-dialog" closedby="any" aria-labelledby="palette-title">
+    <div class="dialog-head">
+      <h1 id="palette-title">Палитра команд <kbd>Ctrl+K</kbd></h1>
+      <button type="button" class="dialog-close" id="palette-close" aria-label="Закрыть">×</button>
+    </div>
+    <input id="palette-input" type="search" placeholder="Поиск экрана или команды..." autofocus />
+    <div id="palette-results" class="palette-results scroller"></div>
+  </dialog>
+
+  <!-- ПОДТВЕРЖДЕНИЕ БЕЗОПАСНОСТИ (нативный modal dialog) -->
+  <dialog id="confirm-dialog" class="hud-dialog confirm-dialog" closedby="closerequest" aria-labelledby="confirm-title">
+    <div class="dialog-head">
+      <h1 id="confirm-title">Подтверждение безопасности</h1>
+    </div>
+    <p id="confirm-tool-label" class="confirm-tool"></p>
+    <pre id="confirm-details" class="confirm-pre scroller"></pre>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" class="hud-btn" autofocus>Отмена</button>
+      <button value="approve" class="hud-btn primary">Разрешить</button>
+    </form>
+  </dialog>
+
+  <script src="core.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

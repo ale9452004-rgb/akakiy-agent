@@ -1,3 +1,3 @@
 @echo off
 cd /d "%~dp0"
-start "" ".\.venv\Scripts\pythonw.exe" main.py --gui
+start "" ".\.venv\Scripts\pythonw.exe" main.py --hud

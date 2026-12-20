@@ -87,6 +87,21 @@ class OllamaManager:
 
         return False
 
+    def list_installed_models(self) -> List[str]:
+        """Возвращает отсортированный список имён установленных моделей Ollama (/api/tags)."""
+        if not self.is_running():
+            return []
+        try:
+            response = requests.get(f"{self.base_url}/api/tags", timeout=2.5)
+            if response.status_code != 200:
+                return []
+            models = response.json().get("models", [])
+            names = [str(m.get("name", "")).strip() for m in models if isinstance(m, dict) and str(m.get("name", "")).strip()]
+            return sorted(set(names))
+        except Exception as e:
+            logger.debug(f"OllamaManager: ошибка получения списка моделей: {e}")
+            return []
+
     def check_model_available(self, model: Optional[str] = None) -> Tuple[bool, str]:
         """
         Проверяет наличие модели в локальном хранилище Ollama (/api/tags).

@@ -19,12 +19,19 @@ from typing import Any, Dict, Optional, Union
 logger = logging.getLogger(__name__)
 
 DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent.parent / "data" / "settings.json"
+DEFAULT_LOCAL_MODEL = "qwen3:8b"
 DEFAULT_VISION_MODEL = "qwen3-vl:4b"
 DEFAULT_LLM_MODE = "local_only"
 VALID_LLM_MODES = ("local_only", "cloud_with_fallback", "smart_hybrid", "cloud_only")
+DEFAULT_TTS_ENGINE = "edge_tts"
+VALID_TTS_ENGINES = ("edge_tts", "silero", "custom_clone", "sapi")
+DEFAULT_TTS_VOICE = "ru-RU-DmitryNeural"
+DEFAULT_TTS_RATE = "+0%"
+DEFAULT_TTS_PITCH = "+0Hz"
 _CORE_SETTING_KEYS = (
     "notification_sound",
     "speak_reminders",
+    "local_model",
     "vision_model",
     "llm_mode",
     "cloud_provider_url",
@@ -32,6 +39,12 @@ _CORE_SETTING_KEYS = (
     "cloud_share_memory",
     "cloud_allow_files",
     "allow_network_tools",
+    "tts_engine",
+    "tts_voice",
+    "tts_rate",
+    "tts_pitch",
+    "tts_ref_audio",
+    "tts_ref_text",
 )
 
 
@@ -47,6 +60,7 @@ class AppSettings:
         # Значения по умолчанию
         self.notification_sound: bool = True
         self.speak_reminders: bool = True
+        self.local_model: str = DEFAULT_LOCAL_MODEL
         self.vision_model: str = DEFAULT_VISION_MODEL
         self.llm_mode: str = DEFAULT_LLM_MODE
         self.cloud_provider_url: str = ""
@@ -54,6 +68,12 @@ class AppSettings:
         self.cloud_share_memory: bool = False
         self.cloud_allow_files: bool = False
         self.allow_network_tools: bool = False
+        self.tts_engine: str = DEFAULT_TTS_ENGINE
+        self.tts_voice: str = DEFAULT_TTS_VOICE
+        self.tts_rate: str = DEFAULT_TTS_RATE
+        self.tts_pitch: str = DEFAULT_TTS_PITCH
+        self.tts_ref_audio: str = ""
+        self.tts_ref_text: str = ""
         self.extra_settings: Dict[str, Any] = {}
 
         self.load()
@@ -62,6 +82,11 @@ class AppSettings:
     def _normalize_llm_mode(value: Any) -> str:
         raw = str(value or "").strip().lower()
         return raw if raw in VALID_LLM_MODES else DEFAULT_LLM_MODE
+
+    @staticmethod
+    def _normalize_tts_engine(value: Any) -> str:
+        raw = str(value or "").strip().lower()
+        return raw if raw in VALID_TTS_ENGINES else DEFAULT_TTS_ENGINE
 
     def load(self) -> bool:
         """Загружает настройки из JSON-файла, если он существует."""
@@ -76,6 +101,12 @@ class AppSettings:
                 if isinstance(data, dict):
                     self.notification_sound = bool(data.get("notification_sound", True))
                     self.speak_reminders = bool(data.get("speak_reminders", True))
+                    raw_local = data.get("local_model")
+                    self.local_model = (
+                        str(raw_local).strip()
+                        if isinstance(raw_local, str) and raw_local.strip()
+                        else DEFAULT_LOCAL_MODEL
+                    )
                     raw_vision = data.get("vision_model")
                     self.vision_model = (
                         str(raw_vision).strip()
@@ -88,6 +119,12 @@ class AppSettings:
                     self.cloud_share_memory = bool(data.get("cloud_share_memory", False))
                     self.cloud_allow_files = bool(data.get("cloud_allow_files", False))
                     self.allow_network_tools = bool(data.get("allow_network_tools", False))
+                    self.tts_engine = self._normalize_tts_engine(data.get("tts_engine"))
+                    self.tts_voice = str(data.get("tts_voice") or DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
+                    self.tts_rate = str(data.get("tts_rate") or DEFAULT_TTS_RATE).strip() or DEFAULT_TTS_RATE
+                    self.tts_pitch = str(data.get("tts_pitch") or DEFAULT_TTS_PITCH).strip() or DEFAULT_TTS_PITCH
+                    self.tts_ref_audio = str(data.get("tts_ref_audio") or "").strip()
+                    self.tts_ref_text = str(data.get("tts_ref_text") or "").strip()
                     self.extra_settings = {
                         k: v for k, v in data.items()
                         if k not in _CORE_SETTING_KEYS
@@ -122,6 +159,7 @@ class AppSettings:
             res = {
                 "notification_sound": self.notification_sound,
                 "speak_reminders": self.speak_reminders,
+                "local_model": self.local_model,
                 "vision_model": self.vision_model,
                 "llm_mode": self.llm_mode,
                 "cloud_provider_url": self.cloud_provider_url,
@@ -129,6 +167,12 @@ class AppSettings:
                 "cloud_share_memory": self.cloud_share_memory,
                 "cloud_allow_files": self.cloud_allow_files,
                 "allow_network_tools": self.allow_network_tools,
+                "tts_engine": self.tts_engine,
+                "tts_voice": self.tts_voice,
+                "tts_rate": self.tts_rate,
+                "tts_pitch": self.tts_pitch,
+                "tts_ref_audio": self.tts_ref_audio,
+                "tts_ref_text": self.tts_ref_text,
             }
             res.update(self.extra_settings)
             return res
@@ -143,6 +187,13 @@ class AppSettings:
                 self.notification_sound = bool(data["notification_sound"])
             if "speak_reminders" in data:
                 self.speak_reminders = bool(data["speak_reminders"])
+            if "local_model" in data:
+                raw_local = data["local_model"]
+                self.local_model = (
+                    str(raw_local).strip()
+                    if isinstance(raw_local, str) and raw_local.strip()
+                    else DEFAULT_LOCAL_MODEL
+                )
             if "vision_model" in data:
                 raw_vision = data["vision_model"]
                 self.vision_model = (
@@ -162,6 +213,18 @@ class AppSettings:
                 self.cloud_allow_files = bool(data["cloud_allow_files"])
             if "allow_network_tools" in data:
                 self.allow_network_tools = bool(data["allow_network_tools"])
+            if "tts_engine" in data:
+                self.tts_engine = self._normalize_tts_engine(data["tts_engine"])
+            if "tts_voice" in data:
+                self.tts_voice = str(data["tts_voice"] or DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
+            if "tts_rate" in data:
+                self.tts_rate = str(data["tts_rate"] or DEFAULT_TTS_RATE).strip() or DEFAULT_TTS_RATE
+            if "tts_pitch" in data:
+                self.tts_pitch = str(data["tts_pitch"] or DEFAULT_TTS_PITCH).strip() or DEFAULT_TTS_PITCH
+            if "tts_ref_audio" in data:
+                self.tts_ref_audio = str(data["tts_ref_audio"] or "").strip()
+            if "tts_ref_text" in data:
+                self.tts_ref_text = str(data["tts_ref_text"] or "").strip()
 
             for k, v in data.items():
                 if k not in _CORE_SETTING_KEYS:
@@ -184,6 +247,12 @@ class AppSettings:
                 self.notification_sound = bool(value)
             elif key == "speak_reminders":
                 self.speak_reminders = bool(value)
+            elif key == "local_model":
+                self.local_model = (
+                    str(value).strip()
+                    if isinstance(value, str) and value.strip()
+                    else DEFAULT_LOCAL_MODEL
+                )
             elif key == "vision_model":
                 self.vision_model = (
                     str(value).strip()
@@ -202,6 +271,18 @@ class AppSettings:
                 self.cloud_allow_files = bool(value)
             elif key == "allow_network_tools":
                 self.allow_network_tools = bool(value)
+            elif key == "tts_engine":
+                self.tts_engine = self._normalize_tts_engine(value)
+            elif key == "tts_voice":
+                self.tts_voice = str(value or DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
+            elif key == "tts_rate":
+                self.tts_rate = str(value or DEFAULT_TTS_RATE).strip() or DEFAULT_TTS_RATE
+            elif key == "tts_pitch":
+                self.tts_pitch = str(value or DEFAULT_TTS_PITCH).strip() or DEFAULT_TTS_PITCH
+            elif key == "tts_ref_audio":
+                self.tts_ref_audio = str(value or "").strip()
+            elif key == "tts_ref_text":
+                self.tts_ref_text = str(value or "").strip()
             else:
                 self.extra_settings[key] = value
 

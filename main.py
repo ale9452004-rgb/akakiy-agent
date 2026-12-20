@@ -43,6 +43,11 @@ def main():
             bridge.stop()
         return
 
+    if len(sys.argv) > 1 and sys.argv[1].lower() in ("--hud", "--web-gui", "hud"):
+        from ui.web_hud import launch_hud
+        launch_hud(start_backends=True)
+        return
+
     if len(sys.argv) > 1 and sys.argv[1].lower() in ("--gui", "-g", "gui"):
         from gui import main as gui_main
         gui_main()

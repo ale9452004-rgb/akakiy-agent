@@ -125,10 +125,21 @@ class Agent:
 
     def _build_default_ai_client(self):
         """Создаёт локальный или гибридный LLM-клиент на основе AppSettings и DPAPI-секретов."""
-        local_client = OllamaClient()
+        local_model = None
         try:
             from tools.settings import get_app_settings
             settings = get_app_settings()
+            cfg_local = getattr(settings, "local_model", None)
+            if isinstance(cfg_local, str) and cfg_local.strip():
+                local_model = cfg_local.strip()
+        except Exception:
+            settings = None
+
+        local_client = OllamaClient(model=local_model)
+        try:
+            if settings is None:
+                from tools.settings import get_app_settings
+                settings = get_app_settings()
             mode = getattr(settings, "llm_mode", "local_only") or "local_only"
             provider_url = getattr(settings, "cloud_provider_url", "") or ""
             cloud_model = getattr(settings, "cloud_model", "") or ""
