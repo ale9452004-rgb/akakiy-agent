@@ -49,7 +49,7 @@ class TestWebHudServer(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_http_serves_static_assets_and_blocks_traversal(self):
-        for rel in ("/", "/styles.css", "/core.js", "/app.js"):
+        for rel in ("/", "/styles.css", "/core.js", "/markdown.js", "/app.js"):
             with urllib.request.urlopen(f"http://127.0.0.1:{self.http_port}{rel}", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 body = resp.read()
@@ -244,8 +244,8 @@ class TestWebHudServer(unittest.TestCase):
         prev = self.server.handle_client_message({
             "action": "tts_preview",
             "payload": {
-                "tts_engine": "edge_tts",
-                "tts_voice": "ru-RU-DmitryNeural",
+                "tts_engine": "silero",
+                "tts_voice": "eugene",
                 "tts_rate": "+0%",
                 "tts_pitch": "+0Hz",
             },
@@ -254,8 +254,8 @@ class TestWebHudServer(unittest.TestCase):
         mock_tts.stop.assert_called()
         mock_tts.speak.assert_called_once()
         _, kwargs = mock_tts.speak.call_args
-        self.assertEqual(kwargs["override"]["engine"], "edge_tts")
-        self.assertEqual(kwargs["override"]["voice"], "ru-RU-DmitryNeural")
+        self.assertEqual(kwargs["override"]["engine"], "silero")
+        self.assertEqual(kwargs["override"]["voice"], "eugene")
 
         stop_res = self.server.handle_client_message({"action": "tts_stop"})
         self.assertTrue(stop_res["success"])
@@ -264,17 +264,17 @@ class TestWebHudServer(unittest.TestCase):
         ts_res = self.server.handle_client_message({
             "action": "tts_save",
             "payload": {
-                "tts_engine": "edge_tts",
-                "tts_voice": "ru-RU-SvetlanaNeural",
-                "tts_rate": "+10%",
-                "tts_pitch": "-6Hz",
+                "tts_engine": "gemini_tts",
+                "tts_voice": "Charon",
+                "tts_gemini_model": "gemini-2.5-flash-preview-tts",
+                "tts_rate": "+0%",
+                "tts_pitch": "+0Hz",
             },
         })
         self.assertTrue(ts_res["success"])
-        self.assertEqual(self.settings.tts_engine, "edge_tts")
-        self.assertEqual(self.settings.tts_voice, "ru-RU-SvetlanaNeural")
-        self.assertEqual(self.settings.tts_rate, "+10%")
-        self.assertEqual(self.settings.tts_pitch, "-6Hz")
+        self.assertEqual(self.settings.tts_engine, "gemini_tts")
+        self.assertEqual(self.settings.tts_voice, "Charon")
+        self.assertEqual(self.settings.tts_gemini_model, "gemini-2.5-flash-preview-tts")
 
         # Загрузка образца голоса в изолированную папку
         samples_dir = self.root / "voice_samples"
@@ -293,6 +293,48 @@ class TestWebHudServer(unittest.TestCase):
                 "payload": {"filename": "evil.exe", "data_b64": fake_wav},
             })
             self.assertFalse(bad["success"])
+
+    def test_chat_attachments_real_image_context_and_files(self):
+        import base64
+        from tools.image_context import ImageContextTracker
+
+        clip_dir = self.root / "clipboard"
+        up_dir = self.root / "uploads"
+        tracker = ImageContextTracker(storage_path=self.root / "img_ctx.json")
+        self.mock_agent.image_context = tracker
+        self.mock_agent.process.reset_mock()
+
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").decode("ascii")
+        txt_b64 = base64.b64encode("Привет из файла".encode("utf-8")).decode("ascii")
+
+        with patch("ui.web_hud.server.CLIPBOARD_DIR", clip_dir), \
+             patch("ui.web_hud.server.UPLOADS_DIR", up_dir):
+            res = self.server.handle_client_message({
+                "action": "chat_send",
+                "payload": {
+                    "text": "проанализируй вложения",
+                    "attachments": [
+                        {"name": "photo.png", "data_b64": f"data:image/png;base64,{png_b64}"},
+                        {"name": "report.txt", "data_b64": f"data:text/plain;base64,{txt_b64}"},
+                        {"name": "virus.exe", "data_b64": txt_b64},
+                    ],
+                },
+            })
+            deadline = time.time() + 3.0
+            while self.server.is_busy and time.time() < deadline:
+                time.sleep(0.05)
+
+        self.assertTrue(res["success"])
+        # Только .png и .txt приняты; .exe отклонён
+        self.assertEqual(len(res["attachments"]), 2)
+        self.assertTrue(tracker.has_active_image(validate_disk=True))
+        active_path = tracker.get_active_image_path(validate_disk=True)
+        self.assertTrue(active_path and active_path.endswith(".png"))
+
+        called_prompt = self.mock_agent.process.call_args[0][0]
+        self.assertIn("[Прикреплённое изображение:", called_prompt)
+        self.assertIn("[Прикреплённый файл:", called_prompt)
+        self.assertNotIn("virus.exe", called_prompt)
 
 
 if __name__ == "__main__":

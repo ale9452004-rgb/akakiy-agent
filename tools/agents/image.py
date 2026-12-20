@@ -13,6 +13,7 @@
 
 from datetime import datetime
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -23,6 +24,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 from config import PROJECT_PATH
 from tools.agents.base import SubAgent
@@ -295,7 +298,7 @@ class ImageAgent(ImageWorkflowMixin, SubAgent):
                         prompt=prompt,
                     )
 
-        # 2. Проверка доступности ComfyUI Worker
+        # 2. Проверка доступности ComfyUI Worker и автозапуск по требованию
         if not self.client.is_available():
             try:
                 from infrastructure.comfyui_manager import get_comfyui_manager
@@ -306,8 +309,15 @@ class ImageAgent(ImageWorkflowMixin, SubAgent):
                         return AgentResult.fail(
                             error="Локальный ComfyUI Worker ещё запускается. Пожалуйста, повторите запрос через несколько секунд."
                         )
-            except Exception:
-                pass
+                elif self.base_url.rstrip("/") == str(getattr(comfy_mgr, "base_url", "")).rstrip("/"):
+                    logger.info("ComfyUI не запущен — выполняется автоматический запуск по требованию...")
+                    ok_start, start_msg = comfy_mgr.ensure_running()
+                    if not ok_start:
+                        return AgentResult.fail(
+                            error=f"Локальный ComfyUI Worker недоступен: {start_msg}"
+                        )
+            except Exception as exc:
+                logger.warning("Ошибка автозапуска ComfyUI по требованию: %s", exc)
 
         if not self.client.is_available():
             return AgentResult.fail(

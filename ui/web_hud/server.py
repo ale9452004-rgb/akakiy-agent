@@ -54,9 +54,16 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 GENERATED_DIR = (PROJECT_PATH / "data" / "generated").resolve()
 CLIPBOARD_DIR = (GENERATED_DIR / "clipboard").resolve()
+UPLOADS_DIR = (GENERATED_DIR / "uploads").resolve()
 VOICE_SAMPLES_DIR = (PROJECT_PATH / "data" / "voice_samples").resolve()
 ALLOWED_VOICE_SAMPLE_EXTS = {".wav", ".mp3", ".ogg"}
 MAX_VOICE_SAMPLE_BYTES = 8 * 1024 * 1024
+ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+ALLOWED_UPLOAD_EXTS = ALLOWED_IMAGE_EXTS | {
+    ".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".py", ".js",
+    ".html", ".css", ".log", ".xlsx", ".pptx", ".xml", ".yaml", ".yml", ".zip",
+}
+MAX_CHAT_UPLOAD_BYTES = 15 * 1024 * 1024
 
 
 def _find_app_browser() -> Optional[str]:
@@ -585,10 +592,11 @@ class AkakiyHudServer:
             "has_cloud_key": has_key,
             "ollama_running": self._ollama_running,
             "installed_ollama_models": list(self._ollama_models),
-            "tts_engine": str(getattr(self.settings, "tts_engine", "edge_tts")),
-            "tts_voice": str(getattr(self.settings, "tts_voice", "ru-RU-DmitryNeural")),
+            "tts_engine": str(getattr(self.settings, "tts_engine", "gemini_tts")),
+            "tts_voice": str(getattr(self.settings, "tts_voice", "Charon")),
             "tts_rate": str(getattr(self.settings, "tts_rate", "+0%")),
             "tts_pitch": str(getattr(self.settings, "tts_pitch", "+0Hz")),
+            "tts_gemini_model": str(getattr(self.settings, "tts_gemini_model", "gemini-2.5-flash-preview-tts")),
             "tts_ref_audio": str(getattr(self.settings, "tts_ref_audio", "")),
             "tts_ref_text": str(getattr(self.settings, "tts_ref_text", "")),
         }
@@ -687,18 +695,42 @@ class AkakiyHudServer:
 
         if action == "chat_send":
             text = str(payload.get("text") or "").strip()
+            saved_attachments: List[Dict[str, str]] = []
             clip_b64 = payload.get("clipboard_image_b64")
             if clip_b64:
-                self._attach_image_b64(str(clip_b64))
-            if not text:
+                saved_path = self._attach_image_b64(str(clip_b64))
+                if saved_path:
+                    saved_attachments.append({"kind": "image", "name": Path(saved_path).name, "path": saved_path})
+            raw_atts = payload.get("attachments")
+            if isinstance(raw_atts, list):
+                for att in raw_atts[:6]:
+                    if not isinstance(att, dict):
+                        continue
+                    item = self._attach_file_payload(
+                        str(att.get("name") or "file"),
+                        str(att.get("data_b64") or ""),
+                    )
+                    if item:
+                        saved_attachments.append(item)
+            if not text and not saved_attachments:
                 return {"success": False, "error": "Empty prompt"}
-            self._submit_chat(text)
-            return {"success": True}
+            if not text and saved_attachments:
+                has_img = any(a["kind"] == "image" for a in saved_attachments)
+                text = "опиши что на картинке" if has_img else "изучи прикреплённый файл"
+            self._submit_chat(text, attachments=saved_attachments)
+            return {"success": True, "attachments": saved_attachments}
 
         if action == "attach_image":
             b64 = str(payload.get("image_b64") or "")
-            saved = self._attach_image_b64(b64)
+            saved = self._attach_image_b64(b64, filename=str(payload.get("name") or ""))
             return {"success": bool(saved), "path": saved or ""}
+
+        if action == "attach_file":
+            item = self._attach_file_payload(
+                str(payload.get("name") or "file"),
+                str(payload.get("data_b64") or ""),
+            )
+            return {"success": bool(item), "attachment": item}
 
         if action == "clear_chat":
             with self._lock:
@@ -925,29 +957,94 @@ class AkakiyHudServer:
     # Внутренние обработчики
     # =========================================================================
 
-    def _attach_image_b64(self, raw_b64: str) -> Optional[str]:
+    def _bind_active_image(self, image_path: Path, prompt: str = "Изображение из Web HUD") -> None:
+        ctx = getattr(self.agent, "image_context", None)
+        if ctx is None:
+            return
+        if hasattr(ctx, "select_active_image"):
+            ctx.select_active_image(str(image_path), prompt=prompt, validate_disk=True, source="hud_upload")
+        elif hasattr(ctx, "set_active_image"):
+            ctx.set_active_image(str(image_path), source="clipboard", prompt=prompt)
+
+    def _attach_image_b64(self, raw_b64: str, filename: str = "") -> Optional[str]:
         try:
+            ext = Path(filename).suffix.lower() if filename else ""
+            if ext not in ALLOWED_IMAGE_EXTS:
+                if raw_b64.startswith("data:image/jpeg"):
+                    ext = ".jpg"
+                elif raw_b64.startswith("data:image/webp"):
+                    ext = ".webp"
+                elif raw_b64.startswith("data:image/gif"):
+                    ext = ".gif"
+                elif raw_b64.startswith("data:image/bmp"):
+                    ext = ".bmp"
+                else:
+                    ext = ".png"
             body = raw_b64.split(",", 1)[1] if "," in raw_b64 else raw_b64
             raw_bytes = base64.b64decode(body)
+            if len(raw_bytes) > MAX_CHAT_UPLOAD_BYTES:
+                self.broadcast("toast", {"kind": "error", "title": "Вложение отклонено", "text": "Изображение превышает 15 МБ."})
+                return None
             CLIPBOARD_DIR.mkdir(parents=True, exist_ok=True)
-            out_path = CLIPBOARD_DIR / f"hud_clip_{int(time.time() * 1000)}.png"
+            stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(filename).stem).strip("_") if filename else "hud_clip"
+            stem = stem or "hud_clip"
+            out_path = CLIPBOARD_DIR / f"{stem}_{int(time.time() * 1000)}{ext}"
             out_path.write_bytes(raw_bytes)
-            if hasattr(self.agent, "image_context") and self.agent.image_context is not None:
-                self.agent.image_context.set_active_image(str(out_path), source="clipboard", prompt="Изображение из буфера HUD")
-            self.append_log("INFO", f"Прикреплено изображение из буфера: {out_path.name}")
+            self._bind_active_image(out_path, prompt=f"Прикреплённое изображение: {out_path.name}")
+            self.append_log("INFO", f"Прикреплено изображение: {out_path.name}")
             return str(out_path)
         except Exception as exc:
             self.append_log("ERR", f"Ошибка вставки изображения: {exc}")
             return None
 
-    def _submit_chat(self, text: str) -> None:
+    def _attach_file_payload(self, filename: str, raw_b64: str) -> Optional[Dict[str, str]]:
+        clean_name = Path(filename or "file").name
+        ext = Path(clean_name).suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTS:
+            msg = f"Тип файла «{ext or 'без расширения'}» не поддерживается."
+            self.append_log("ERR", msg)
+            self.broadcast("toast", {"kind": "error", "title": "Вложение отклонено", "text": msg})
+            return None
+        if not raw_b64:
+            return None
+        if ext in ALLOWED_IMAGE_EXTS:
+            saved = self._attach_image_b64(raw_b64, filename=clean_name)
+            return {"kind": "image", "name": clean_name, "path": saved} if saved else None
+        try:
+            body = raw_b64.split(",", 1)[1] if "," in raw_b64 else raw_b64
+            raw_bytes = base64.b64decode(body)
+            if len(raw_bytes) > MAX_CHAT_UPLOAD_BYTES:
+                msg = f"Файл {clean_name} превышает 15 МБ."
+                self.broadcast("toast", {"kind": "error", "title": "Вложение отклонено", "text": msg})
+                return None
+            UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+            stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(clean_name).stem).strip("_") or "upload"
+            out_path = UPLOADS_DIR / f"{stem}_{int(time.time() * 1000)}{ext}"
+            out_path.write_bytes(raw_bytes)
+            self.append_log("INFO", f"Прикреплён файл: {out_path.name} ({len(raw_bytes)} байт)")
+            return {"kind": "file", "name": clean_name, "path": str(out_path)}
+        except Exception as exc:
+            self.append_log("ERR", f"Ошибка сохранения файла {clean_name}: {exc}")
+            return None
+
+    def _submit_chat(self, text: str, attachments: Optional[List[Dict[str, str]]] = None) -> None:
+        att_list = list(attachments or [])
+        agent_input = text
+        if att_list:
+            notes = []
+            for att in att_list:
+                tag = "Прикреплённое изображение" if att.get("kind") == "image" else "Прикреплённый файл"
+                notes.append(f"[{tag}: {att.get('path')}]")
+            agent_input = f"{text}\n" + "\n".join(notes)
+
         user_msg = {
             "id": f"u_{int(time.time() * 1000)}",
             "author": "Вы",
             "role": "user",
             "text": text,
             "time": time.strftime("%H:%M:%S"),
-            "badge": None,
+            "badge": f"📎 {len(att_list)}" if att_list else None,
+            "attachments": [{"kind": a.get("kind"), "name": a.get("name"), "path": a.get("path")} for a in att_list],
             "artifacts": [],
             "created_files": [],
             "suggestions": [],
@@ -956,9 +1053,9 @@ class AkakiyHudServer:
             self.chat_history.append(user_msg)
             self.is_busy = True
         self.broadcast("chat_message", user_msg)
-        self.append_log("USER", text)
+        self.append_log("USER", text + (f" ({len(att_list)} влож.)" if att_list else ""))
         self.set_state("thinking", "АНАЛИЗ ЗАПРОСА")
-        threading.Thread(target=self._worker_agent, args=(text,), daemon=True).start()
+        threading.Thread(target=self._worker_agent, args=(agent_input,), daemon=True).start()
 
     def _worker_agent(self, user_input: str) -> None:
         try:
@@ -1166,6 +1263,8 @@ class AkakiyHudServer:
                             old_tts.shutdown()
                         except Exception:
                             pass
+                if hasattr(self.voice, "tts") and self.voice.tts is not None:
+                    self.voice.tts.on_audio_level = self.set_audio_level
             except Exception as exc:
                 self.broadcast("toast", {"kind": "error", "title": "Голосовой режим", "text": f"Недоступен: {exc}"})
                 self.append_log("ERR", f"VoiceService недоступен: {exc}")
@@ -1315,10 +1414,12 @@ class AkakiyHudServer:
 
     def _get_tts_engine(self) -> Any:
         if self.voice is not None and getattr(self.voice, "tts", None) is not None:
+            self.voice.tts.on_audio_level = self.set_audio_level
             return self.voice.tts
         if self._preview_tts is None:
             from voice.tts import TextToSpeechEngine
             self._preview_tts = TextToSpeechEngine()
+        self._preview_tts.on_audio_level = self.set_audio_level
         return self._preview_tts
 
     def _apply_tts_settings_to_engines(self) -> None:
@@ -1333,6 +1434,7 @@ class AkakiyHudServer:
                         voice=self.settings.tts_voice,
                         rate=self.settings.tts_rate,
                         pitch=self.settings.tts_pitch,
+                        gemini_model=self.settings.tts_gemini_model,
                         ref_audio=self.settings.tts_ref_audio,
                         ref_text=self.settings.tts_ref_text,
                     )
@@ -1341,7 +1443,7 @@ class AkakiyHudServer:
 
     def _save_tts_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         updates: Dict[str, Any] = {}
-        for key in ("tts_engine", "tts_voice", "tts_rate", "tts_pitch", "tts_ref_audio", "tts_ref_text"):
+        for key in ("tts_engine", "tts_voice", "tts_rate", "tts_pitch", "tts_gemini_model", "tts_ref_audio", "tts_ref_text"):
             if key in payload:
                 updates[key] = payload[key]
         if not updates:
@@ -1355,15 +1457,26 @@ class AkakiyHudServer:
     def _preview_tts_voice(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         text = str(payload.get("text") or "Привет! Я Акакий. Системы CORE 2.5 готовы к работе.").strip()
         override = {
-            "engine": str(payload.get("tts_engine") or getattr(self.settings, "tts_engine", "edge_tts")).strip(),
-            "voice": str(payload.get("tts_voice") or getattr(self.settings, "tts_voice", "ru-RU-DmitryNeural")).strip(),
+            "engine": str(payload.get("tts_engine") or getattr(self.settings, "tts_engine", "gemini_tts")).strip(),
+            "voice": str(payload.get("tts_voice") or getattr(self.settings, "tts_voice", "Charon")).strip(),
             "rate": str(payload.get("tts_rate") or getattr(self.settings, "tts_rate", "+0%")).strip(),
             "pitch": str(payload.get("tts_pitch") or getattr(self.settings, "tts_pitch", "+0Hz")).strip(),
+            "gemini_model": str(payload.get("tts_gemini_model") or getattr(self.settings, "tts_gemini_model", "gemini-2.5-flash-preview-tts")).strip(),
         }
         try:
             tts = self._get_tts_engine()
             tts.stop()
-            tts.speak(text, override=override)
+
+            def _on_preview_start() -> None:
+                if not self.is_busy and not self.voice_active:
+                    self.set_state("speaking", "ОТВЕТ")
+
+            def _on_preview_finish() -> None:
+                self.set_audio_level(0.0)
+                if not self.is_busy and not self.voice_active:
+                    self.set_state("idle", "ГОТОВ")
+
+            tts.speak(text, on_start=_on_preview_start, on_finish=_on_preview_finish, override=override)
             label = f"{override['engine']} • {override['voice']}"
             self.broadcast("toast", {"kind": "success", "title": "Прослушивание голоса", "text": f"Воспроизвожу ({label})..."})
             return {"success": True, "engine": override["engine"], "voice": override["voice"]}
@@ -1377,6 +1490,9 @@ class AkakiyHudServer:
                 self.voice.tts.stop()
             if self._preview_tts is not None:
                 self._preview_tts.stop()
+            self.set_audio_level(0.0)
+            if not self.is_busy and not self.voice_active:
+                self.set_state("idle", "ГОТОВ")
             return {"success": True}
         except Exception as exc:
             return {"success": False, "error": str(exc)}
@@ -1436,6 +1552,7 @@ class AkakiyHudServer:
             "tts_voice",
             "tts_rate",
             "tts_pitch",
+            "tts_gemini_model",
             "tts_ref_audio",
             "tts_ref_text",
         ):
@@ -1520,7 +1637,8 @@ def launch_hud(start_backends: bool = True) -> None:
         if getattr(settings, "llm_mode", "local_only") != "cloud_only":
             ollama_mgr = get_ollama_manager()
             ollama_mgr.start_or_connect()
-        comfyui_mgr = get_comfyui_manager()
+        if bool(settings.get("auto_start_comfyui", True)):
+            comfyui_mgr = get_comfyui_manager()
 
     server = AkakiyHudServer(ollama_mgr=ollama_mgr, comfyui_mgr=comfyui_mgr)
     if comfyui_mgr is not None:

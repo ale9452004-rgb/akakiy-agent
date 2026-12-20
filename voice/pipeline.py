@@ -161,7 +161,8 @@ def extract_speech_text(payload: Any) -> str:
 
         # 2.5. Ошибки верхнего уровня
         if p_type == "error" or payload.get("success") is False:
-            return f"Ошибка: {payload.get('error') or payload.get('message') or 'Произошла ошибка при обработке запроса.'}"
+            err_txt = str(payload.get("error") or payload.get("message") or "Произошла ошибка при обработке запроса.").strip()
+            return err_txt if err_txt.lower().startswith("ошибка") else f"Ошибка: {err_txt}"
 
         # 2.6. Общие поля
         if "message" in payload and payload["message"]:
@@ -374,7 +375,7 @@ class VoicePipeline:
                 logger.error(f"Ошибка агента при обработке голосового запроса '{cmd_for_agent}': {ag_ex}", exc_info=True)
                 result_payload = {
                     "type": "error",
-                    "error": f"Ошибка агента: {ag_ex}"
+                    "error": str(ag_ex)
                 }
         else:
             result_payload = {

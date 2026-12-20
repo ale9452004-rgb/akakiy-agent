@@ -23,11 +23,12 @@ DEFAULT_LOCAL_MODEL = "qwen3:8b"
 DEFAULT_VISION_MODEL = "qwen3-vl:4b"
 DEFAULT_LLM_MODE = "local_only"
 VALID_LLM_MODES = ("local_only", "cloud_with_fallback", "smart_hybrid", "cloud_only")
-DEFAULT_TTS_ENGINE = "edge_tts"
-VALID_TTS_ENGINES = ("edge_tts", "silero", "custom_clone", "sapi")
-DEFAULT_TTS_VOICE = "ru-RU-DmitryNeural"
+DEFAULT_TTS_ENGINE = "gemini_tts"
+VALID_TTS_ENGINES = ("gemini_tts", "silero", "custom_clone", "sapi")
+DEFAULT_TTS_VOICE = "Charon"
 DEFAULT_TTS_RATE = "+0%"
 DEFAULT_TTS_PITCH = "+0Hz"
+DEFAULT_TTS_GEMINI_MODEL = "gemini-2.5-flash-preview-tts"
 _CORE_SETTING_KEYS = (
     "notification_sound",
     "speak_reminders",
@@ -43,6 +44,7 @@ _CORE_SETTING_KEYS = (
     "tts_voice",
     "tts_rate",
     "tts_pitch",
+    "tts_gemini_model",
     "tts_ref_audio",
     "tts_ref_text",
 )
@@ -72,6 +74,7 @@ class AppSettings:
         self.tts_voice: str = DEFAULT_TTS_VOICE
         self.tts_rate: str = DEFAULT_TTS_RATE
         self.tts_pitch: str = DEFAULT_TTS_PITCH
+        self.tts_gemini_model: str = DEFAULT_TTS_GEMINI_MODEL
         self.tts_ref_audio: str = ""
         self.tts_ref_text: str = ""
         self.extra_settings: Dict[str, Any] = {}
@@ -123,6 +126,7 @@ class AppSettings:
                     self.tts_voice = str(data.get("tts_voice") or DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
                     self.tts_rate = str(data.get("tts_rate") or DEFAULT_TTS_RATE).strip() or DEFAULT_TTS_RATE
                     self.tts_pitch = str(data.get("tts_pitch") or DEFAULT_TTS_PITCH).strip() or DEFAULT_TTS_PITCH
+                    self.tts_gemini_model = str(data.get("tts_gemini_model") or DEFAULT_TTS_GEMINI_MODEL).strip() or DEFAULT_TTS_GEMINI_MODEL
                     self.tts_ref_audio = str(data.get("tts_ref_audio") or "").strip()
                     self.tts_ref_text = str(data.get("tts_ref_text") or "").strip()
                     self.extra_settings = {
@@ -171,6 +175,7 @@ class AppSettings:
                 "tts_voice": self.tts_voice,
                 "tts_rate": self.tts_rate,
                 "tts_pitch": self.tts_pitch,
+                "tts_gemini_model": self.tts_gemini_model,
                 "tts_ref_audio": self.tts_ref_audio,
                 "tts_ref_text": self.tts_ref_text,
             }
@@ -221,6 +226,8 @@ class AppSettings:
                 self.tts_rate = str(data["tts_rate"] or DEFAULT_TTS_RATE).strip() or DEFAULT_TTS_RATE
             if "tts_pitch" in data:
                 self.tts_pitch = str(data["tts_pitch"] or DEFAULT_TTS_PITCH).strip() or DEFAULT_TTS_PITCH
+            if "tts_gemini_model" in data:
+                self.tts_gemini_model = str(data["tts_gemini_model"] or DEFAULT_TTS_GEMINI_MODEL).strip() or DEFAULT_TTS_GEMINI_MODEL
             if "tts_ref_audio" in data:
                 self.tts_ref_audio = str(data["tts_ref_audio"] or "").strip()
             if "tts_ref_text" in data:
@@ -279,6 +286,8 @@ class AppSettings:
                 self.tts_rate = str(value or DEFAULT_TTS_RATE).strip() or DEFAULT_TTS_RATE
             elif key == "tts_pitch":
                 self.tts_pitch = str(value or DEFAULT_TTS_PITCH).strip() or DEFAULT_TTS_PITCH
+            elif key == "tts_gemini_model":
+                self.tts_gemini_model = str(value or DEFAULT_TTS_GEMINI_MODEL).strip() or DEFAULT_TTS_GEMINI_MODEL
             elif key == "tts_ref_audio":
                 self.tts_ref_audio = str(value or "").strip()
             elif key == "tts_ref_text":

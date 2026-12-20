@@ -1,15 +1,11 @@
-import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
-import ctypes
 import html
 import logging
-import os
 from pathlib import Path
 import queue
 import re
-import tempfile
 import threading
-import time
 from typing import Any, Callable, Dict, Optional
 
 from voice.cleaner import clean_for_speech
@@ -22,41 +18,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SILERO_MODEL_PATH = PROJECT_ROOT / "models" / "silero" / "v4_ru.pt"
 SILERO_SAMPLE_RATE = 48000
 SILERO_SPEAKERS = ("eugene", "aidar", "baya", "kseniya", "xenia")
-EDGE_TTS_VOICES = ("ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural")
-_EDGE_RATE_RE = re.compile(r"^[+-]\d{1,3}%$")
-_EDGE_PITCH_RE = re.compile(r"^[+-]\d{1,3}Hz$")
-
-
-def _normalize_edge_rate(val: Any) -> str:
-    raw = str(val or "+0%").strip()
-    if _EDGE_RATE_RE.match(raw):
-        return raw
-    try:
-        num = int(float(raw.replace("%", "")))
-        num = max(-50, min(50, num))
-        return f"{num:+d}%"
-    except Exception:
-        return "+0%"
-
-
-def _normalize_edge_pitch(val: Any) -> str:
-    raw = str(val or "+0Hz").strip()
-    if _EDGE_PITCH_RE.match(raw):
-        return raw
-    try:
-        num = int(float(raw.replace("Hz", "").replace("hz", "")))
-        num = max(-50, min(50, num))
-        return f"{num:+d}Hz"
-    except Exception:
-        return "+0Hz"
-
-
-def _is_edge_tts_available() -> bool:
-    try:
-        import edge_tts  # noqa: F401
-        return True
-    except Exception:
-        return False
+GEMINI_TTS_VOICES = ("Charon", "Orus", "Puck", "Fenrir", "Kore", "Aoede", "Zephyr")
+DEFAULT_GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+GEMINI_TTS_MODELS = ("gemini-2.5-flash-preview-tts", "gemini-3.1-flash-tts-preview")
 
 
 def split_text_into_speech_chunks(
@@ -137,29 +101,16 @@ def split_text_into_speech_chunks(
     return final_chunks
 
 
-def _split_edge_chunks_fast(text: str) -> list[str]:
-    """Разбивает текст для быстрого старта Edge TTS: первый чанк — короткое первое предложение."""
-    clean = (text or "").strip()
-    if not clean:
-        return []
-    m = re.match(r"^(.{12,140}?[.!?])\s+(.+)$", clean, flags=re.DOTALL)
-    if m:
-        head = m.group(1).strip()
-        tail = split_text_into_speech_chunks(m.group(2).strip(), target_chunk_chars=220, max_chunk_chars=320)
-        return [head] + tail
-    return split_text_into_speech_chunks(clean, target_chunk_chars=220, max_chunk_chars=320)
-
-
 class TextToSpeechEngine:
     """
     Потокобезопасный локальный движок озвучивания речи.
     Обрабатывает фразы через внутреннюю очередь в выделенном рабочем потоке.
 
     Основной движок (выбирается в AppSettings / «Настр.» → «ГОЛОС (TTS)»):
-      - Edge TTS (`ru-RU-DmitryNeural`, `ru-RU-SvetlanaNeural`) — максимально живая речь без нагрузки на VRAM;
-      - Silero TTS v4_ru (48 кГц, выбор дикторов: `eugene`, `aidar`, `baya`, `kseniya`, `xenia`, строго на CPU);
+      - Gemini TTS (`gemini-2.5-flash-preview-tts` / `gemini-3.1-flash-tts-preview`) — живые актёрские голоса, 0 МБ VRAM, нативный PCM 24 кГц;
+      - Silero TTS v4_ru (48 кГц, выбор дикторов: `eugene`, `aidar`, `baya`, `kseniya`, `xenia`, строго на CPU, резерв при 429/офлайн);
       - слот `custom_clone` (под будущее локальное клонирование Qwen3-TTS по своему .wav-образцу);
-      - автоматический резервный откат: Edge TTS -> Silero (48 кГц) -> Windows SAPI (Microsoft Pavel).
+      - автоматический резервный откат: Gemini TTS -> Silero (48 кГц) -> Windows SAPI (Microsoft Pavel).
     """
 
     def __init__(
@@ -172,6 +123,7 @@ class TextToSpeechEngine:
         tts_voice: Optional[str] = None,
         tts_rate: Optional[str] = None,
         tts_pitch: Optional[str] = None,
+        gemini_model: Optional[str] = None,
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
     ):
@@ -182,13 +134,15 @@ class TextToSpeechEngine:
         self.model_path = Path(model_path) if model_path else DEFAULT_SILERO_MODEL_PATH
 
         # Загружаем параметры голоса из AppSettings (если не переданы явно)
-        cfg_engine, cfg_voice, cfg_rate, cfg_pitch, cfg_ref, cfg_ref_txt = self._read_app_voice_settings()
-        self.tts_engine: str = str(engine or cfg_engine or "edge_tts").strip().lower()
-        self.tts_voice: str = str(tts_voice or cfg_voice or "ru-RU-DmitryNeural").strip()
-        if self.tts_engine == "silero" and self.tts_voice.lower() in SILERO_SPEAKERS:
+        cfg_engine, cfg_voice, cfg_rate, cfg_pitch, cfg_gmodel, cfg_ref, cfg_ref_txt = self._read_app_voice_settings()
+        self.tts_engine: str = str(engine or cfg_engine or "gemini_tts").strip().lower()
+        self.tts_voice: str = str(tts_voice or cfg_voice or "Charon").strip()
+        if self.tts_voice.lower() in SILERO_SPEAKERS:
             self.voice_name_hint = self.tts_voice.lower()
-        self.tts_rate: str = _normalize_edge_rate(tts_rate if tts_rate is not None else cfg_rate)
-        self.tts_pitch: str = _normalize_edge_pitch(tts_pitch if tts_pitch is not None else cfg_pitch)
+        self.tts_rate: str = str(tts_rate if tts_rate is not None else cfg_rate).strip() or "+0%"
+        self.tts_pitch: str = str(tts_pitch if tts_pitch is not None else cfg_pitch).strip() or "+0Hz"
+        raw_gm = str(gemini_model if gemini_model is not None else cfg_gmodel).strip()
+        self.tts_gemini_model: str = raw_gm if raw_gm in GEMINI_TTS_MODELS else DEFAULT_GEMINI_TTS_MODEL
         self.tts_ref_audio: str = str(ref_audio if ref_audio is not None else cfg_ref).strip()
         self.tts_ref_text: str = str(ref_text if ref_text is not None else cfg_ref_txt).strip()
 
@@ -197,21 +151,21 @@ class TextToSpeechEngine:
         self._current_stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
 
-        self._backend = "none"  # "edge_tts", "silero", "custom_clone" или "sapi"
+        self._backend = "none"  # "gemini_tts", "silero", "custom_clone" или "sapi"
         self._silero_model = None
         self._speaker = None
         self._engine = None  # Алиас для обратной совместимости с тестами/моками
         self._current_stream = None
-        self._current_mci_alias: Optional[str] = None
-        self._mci_counter = 0
         self._silero_lock = threading.Lock()
         self.last_error: Optional[str] = None
         self.last_backend_used: Optional[str] = None
+        self.on_audio_level: Optional[Callable[[float], None]] = None
 
         self.voice_name: str = "Инициализация..."
         self._is_speaking = False
+        self._emit_audio_level(0.0)
 
-        # 1. Инициализация выбранного движка (Silero загружается лениво при fallback)
+        # 1. Инициализация выбранного движка (Silero грузится лениво при fallback из Gemini TTS)
         self._select_backend()
 
         # 2. Запуск рабочего потока обработки очереди
@@ -223,29 +177,25 @@ class TextToSpeechEngine:
             from tools.settings import get_app_settings
             s = get_app_settings()
             return (
-                getattr(s, "tts_engine", "edge_tts"),
-                getattr(s, "tts_voice", "ru-RU-DmitryNeural"),
+                getattr(s, "tts_engine", "gemini_tts"),
+                getattr(s, "tts_voice", "Charon"),
                 getattr(s, "tts_rate", "+0%"),
                 getattr(s, "tts_pitch", "+0Hz"),
+                getattr(s, "tts_gemini_model", DEFAULT_GEMINI_TTS_MODEL),
                 getattr(s, "tts_ref_audio", ""),
                 getattr(s, "tts_ref_text", ""),
             )
         except Exception:
-            return ("edge_tts", "ru-RU-DmitryNeural", "+0%", "+0Hz", "", "")
+            return ("gemini_tts", "Charon", "+0%", "+0Hz", DEFAULT_GEMINI_TTS_MODEL, "", "")
 
     def _select_backend(self) -> None:
         eng = self.tts_engine
-        if eng == "edge_tts" and _is_edge_tts_available():
-            self._backend = "edge_tts"
-            voice = self.tts_voice if self.tts_voice in EDGE_TTS_VOICES or "-" in self.tts_voice else "ru-RU-DmitryNeural"
-            self.voice_name = f"Edge TTS {voice} (Neural)"
+        if eng == "gemini_tts":
+            self._backend = "gemini_tts"
+            v = self.tts_voice if self.tts_voice in GEMINI_TTS_VOICES else "Charon"
+            self.voice_name = f"Gemini TTS {v} ({self.tts_gemini_model})"
             return
-        if eng == "custom_clone":
-            if _is_edge_tts_available():
-                self._backend = "edge_tts"
-                self.voice_name = "Слот клонирования (временный Edge TTS)"
-                return
-        if eng in ("silero", "edge_tts", "custom_clone"):
+        if eng in ("silero", "custom_clone"):
             if self._init_silero():
                 return
         self._init_sapi_sync()
@@ -256,20 +206,25 @@ class TextToSpeechEngine:
         voice: Optional[str] = None,
         rate: Optional[str] = None,
         pitch: Optional[str] = None,
+        gemini_model: Optional[str] = None,
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
     ) -> None:
         """Применяет новые настройки голоса на лету без перезапуска Акакия."""
         if engine is not None:
-            self.tts_engine = str(engine).strip().lower() or "edge_tts"
+            raw_eng = str(engine).strip().lower()
+            self.tts_engine = raw_eng if raw_eng in ("gemini_tts", "silero", "custom_clone", "sapi") else "gemini_tts"
         if voice is not None and str(voice).strip():
             self.tts_voice = str(voice).strip()
             if self.tts_voice.lower() in SILERO_SPEAKERS:
                 self.voice_name_hint = self.tts_voice.lower()
         if rate is not None:
-            self.tts_rate = _normalize_edge_rate(rate)
+            self.tts_rate = str(rate).strip() or "+0%"
         if pitch is not None:
-            self.tts_pitch = _normalize_edge_pitch(pitch)
+            self.tts_pitch = str(pitch).strip() or "+0Hz"
+        if gemini_model is not None and str(gemini_model).strip():
+            gm = str(gemini_model).strip()
+            self.tts_gemini_model = gm if gm in GEMINI_TTS_MODELS else DEFAULT_GEMINI_TTS_MODEL
         if ref_audio is not None:
             self.tts_ref_audio = str(ref_audio).strip()
         if ref_text is not None:
@@ -303,6 +258,11 @@ class TextToSpeechEngine:
                 self._silero_model = torch.package.PackageImporter(str(self.model_path)).load_pickle("tts_models", "model")
                 self._silero_model.to(device)
                 speaker = self.voice_name_hint if hasattr(self._silero_model, "speakers") and self.voice_name_hint in self._silero_model.speakers else "eugene"
+                # Прогреваем модель короткой фразой, чтобы первый ответ звучал за ~0.1–0.2 с
+                try:
+                    self._silero_model.apply_tts(text="ок.", speaker=speaker, sample_rate=SILERO_SAMPLE_RATE)
+                except Exception:
+                    pass
                 self.voice_name = f"Silero {speaker.capitalize()} (48 кГц CPU)"
                 self._backend = "silero"
                 logger.info(f"Инициализирован TTS: {self.voice_name}")
@@ -385,157 +345,183 @@ class TextToSpeechEngine:
             self._speaker = None
             return False
 
-    def _speak_edge_tts(
+    def _emit_audio_level(self, level: float) -> None:
+        cb = self.on_audio_level
+        if cb is not None and callable(cb):
+            try:
+                cb(max(0.0, min(1.0, float(level))))
+            except Exception:
+                pass
+
+    @staticmethod
+    def _chunk_rms_level(chunk) -> float:
+        try:
+            import numpy as np
+            arr = np.asarray(chunk, dtype="float32")
+            if arr.size == 0:
+                return 0.0
+            rms = float(np.sqrt(np.mean(arr * arr)))
+            return min(1.0, rms * 3.8)
+        except Exception:
+            return 0.0
+
+    def _speak_gemini_tts(
         self,
         text: str,
         voice: Optional[str] = None,
-        rate: Optional[str] = None,
-        pitch: Optional[str] = None,
+        model: Optional[str] = None,
         on_start: Optional[Callable[[], None]] = None,
     ) -> None:
-        """Синтезирует живую речь через Edge TTS (по фразам) и воспроизводит через Windows MCI."""
-        import edge_tts
+        """Синтезирует живую речь через Gemini TTS API (PCM 24 кГц) с предзагрузкой чанков."""
+        import numpy as np
+        import requests
+        import sounddevice as sd
+        from tools.secrets import get_secrets_manager
 
-        chosen_voice = str(voice or self.tts_voice or "ru-RU-DmitryNeural").strip()
-        if chosen_voice.lower() in SILERO_SPEAKERS or "-" not in chosen_voice:
-            chosen_voice = "ru-RU-DmitryNeural"
-        chosen_rate = _normalize_edge_rate(rate if rate is not None else self.tts_rate)
-        chosen_pitch = _normalize_edge_pitch(pitch if pitch is not None else self.tts_pitch)
+        api_key = (get_secrets_manager().get_secret("cloud_llm_api_key") or "").strip()
+        if not api_key:
+            raise RuntimeError("Не задан API-ключ Gemini в Windows DPAPI.")
 
-        chunks = _split_edge_chunks_fast(text)
+        chosen_voice = str(voice or self.tts_voice or "Charon").strip()
+        if chosen_voice not in GEMINI_TTS_VOICES:
+            chosen_voice = "Charon"
+        chosen_model = str(model or self.tts_gemini_model or DEFAULT_GEMINI_TTS_MODEL).strip()
+        if chosen_model not in GEMINI_TTS_MODELS:
+            chosen_model = DEFAULT_GEMINI_TTS_MODEL
+
+        # Экономим квоту Gemini TTS RPM: короткие/средние ответы шлём 1 запросом (<= 480 симв.)
+        clean = (text or "").strip()
+        if len(clean) <= 480:
+            chunks = [clean] if clean else []
+        else:
+            chunks = split_text_into_speech_chunks(clean, target_chunk_chars=480, max_chunk_chars=650)
         if not chunks:
             return
 
-        mci = ctypes.windll.winmm.mciSendStringW
-        err_fn = ctypes.windll.winmm.mciGetErrorStringW
-        first_chunk = True
+        alt_model = next((m for m in GEMINI_TTS_MODELS if m != chosen_model), chosen_model)
+        model_order = [chosen_model] if alt_model == chosen_model else [chosen_model, alt_model]
 
-        def _download_chunk(seg: str) -> str:
-            """Синтезирует один чанк Edge TTS во временный MP3 (с 1 автоповтором)."""
-            tmp_fd, tmp_path = tempfile.mkstemp(prefix="akakiy_tts_", suffix=".mp3")
-            os.close(tmp_fd)
-
-            async def _synth():
-                comm = edge_tts.Communicate(text=seg, voice=chosen_voice, rate=chosen_rate, pitch=chosen_pitch)
-                await asyncio.wait_for(comm.save(tmp_path), timeout=25.0)
-
-            last_exc = None
-            try:
-                for attempt in range(2):
-                    if self._current_stop_event.is_set() or self._stop_event.is_set():
-                        return ""
+        def _fetch_pcm(seg: str):
+            payload = {
+                "contents": [{"parts": [{"text": seg}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {
+                            "prebuiltVoiceConfig": {"voiceName": chosen_voice}
+                        }
+                    },
+                },
+            }
+            last_err = None
+            for mdl in model_order:
+                endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
+                resp = requests.post(
+                    endpoint,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=20,
+                )
+                if resp.status_code != 200:
+                    short_err = f"HTTP {resp.status_code}"
                     try:
-                        asyncio.run(_synth())
-                        last_exc = None
-                        break
-                    except Exception as exc:
-                        last_exc = exc
-                        if attempt == 0 and not self._current_stop_event.is_set() and not self._stop_event.is_set():
-                            time.sleep(0.35)
-                if last_exc is not None:
-                    raise last_exc
-                if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
-                    raise RuntimeError("Edge TTS вернул пустой аудиофайл.")
-                return tmp_path
-            except Exception:
-                try:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                except OSError:
-                    pass
-                raise
+                        err_obj = resp.json().get("error", {})
+                        if err_obj.get("message"):
+                            short_err = f"HTTP {resp.status_code}: {str(err_obj['message']).splitlines()[0][:120]}"
+                    except Exception:
+                        pass
+                    last_err = RuntimeError(f"Gemini TTS ({mdl}) {short_err}")
+                    continue
+                data = resp.json()
+                cands = data.get("candidates") or []
+                cand = cands[0] if cands and isinstance(cands[0], dict) else {}
+                parts = (cand.get("content") or {}).get("parts") or []
+                inline = next((p.get("inlineData") for p in parts if isinstance(p, dict) and p.get("inlineData")), None)
+                if not inline or not inline.get("data"):
+                    reason = cand.get("finishReason") or "empty"
+                    last_err = RuntimeError(f"Gemini TTS ({mdl}) вернул пустое аудио ({reason})")
+                    continue
+                mime = str(inline.get("mimeType") or "")
+                rate_match = re.search(r"rate=(\d+)", mime)
+                sr = int(rate_match.group(1)) if rate_match else 24000
+                raw = base64.b64decode(inline["data"])
+                audio = np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
+                return audio, sr
+            raise last_err or RuntimeError("Gemini TTS не вернул аудио.")
 
-        def _remove_file(path: str) -> None:
-            if path:
-                try:
-                    if os.path.exists(path):
-                        os.remove(path)
-                except OSError:
-                    pass
-
-        # Последовательно скачиваем строго по 1 чанку, но параллельно с воспроизведением предыдущего
-        # (max_workers=1): ноль пауз между предложениями и без лишней нагрузки на WebSocket.
-        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Akakiy-EdgePrefetch")
-        pending_future = pool.submit(_download_chunk, chunks[0])
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Akakiy-GeminiTTS")
+        pending_future = pool.submit(_fetch_pcm, chunks[0])
+        stream = None
+        current_sr = 0
+        first_chunk = True
         try:
             for idx in range(len(chunks)):
                 if self._current_stop_event.is_set() or self._stop_event.is_set():
                     break
-
                 try:
-                    tmp_path = pending_future.result()
+                    audio_np, sr = pending_future.result()
                 except Exception as exc:
                     if idx > 0:
-                        self.last_error = f"Edge TTS (чанк {idx + 1}/{len(chunks)}): {exc}"
+                        self.last_error = f"Gemini TTS (чанк {idx + 1}/{len(chunks)}): {exc}"
                         logger.warning(self.last_error)
                         break
                     raise
 
-                # Если остановлено во время загрузки — подчищаем файл и выходим
-                if not tmp_path or self._current_stop_event.is_set() or self._stop_event.is_set():
-                    _remove_file(tmp_path)
+                if self._current_stop_event.is_set() or self._stop_event.is_set():
                     break
 
-                # Запускаем загрузку следующего чанка, пока текущий играет
                 next_future = None
-                if idx + 1 < len(chunks) and not self._current_stop_event.is_set() and not self._stop_event.is_set():
-                    next_future = pool.submit(_download_chunk, chunks[idx + 1])
+                if idx + 1 < len(chunks):
+                    next_future = pool.submit(_fetch_pcm, chunks[idx + 1])
 
-                self._mci_counter += 1
-                alias = f"akakiy_tts_{id(self)}_{self._mci_counter}"
-                try:
-                    open_rc = mci(f'open "{tmp_path}" type mpegvideo alias {alias}', None, 0, None)
-                    if open_rc != 0:
-                        ebuf = ctypes.create_unicode_buffer(256)
-                        err_fn(open_rc, ebuf, 256)
-                        raise RuntimeError(f"Ошибка открытия MP3 через Windows MCI ({open_rc}): {ebuf.value}")
+                if stream is None or current_sr != sr:
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                    stream = sd.OutputStream(samplerate=sr, channels=1, dtype="float32")
+                    self._current_stream = stream
+                    stream.start()
+                    current_sr = sr
 
-                    self._current_mci_alias = alias
-                    play_rc = mci(f"play {alias}", None, 0, None)
-                    if play_rc != 0:
-                        ebuf = ctypes.create_unicode_buffer(256)
-                        err_fn(play_rc, ebuf, 256)
-                        raise RuntimeError(f"Ошибка воспроизведения MP3 через Windows MCI ({play_rc}): {ebuf.value}")
+                if first_chunk:
+                    first_chunk = False
+                    if on_start and callable(on_start):
+                        try:
+                            on_start()
+                        except Exception:
+                            pass
 
-                    if first_chunk:
-                        first_chunk = False
-                        if on_start and callable(on_start):
-                            try:
-                                on_start()
-                            except Exception:
-                                pass
-
-                    buf = ctypes.create_unicode_buffer(64)
-                    while not self._current_stop_event.is_set() and not self._stop_event.is_set():
-                        mci(f"status {alias} mode", buf, 64, None)
-                        mode = buf.value.strip().lower()
-                        if mode in ("stopped", ""):
-                            break
-                        time.sleep(0.04)
-                finally:
-                    if self._current_mci_alias == alias:
-                        self._current_mci_alias = None
-                    try:
-                        mci(f"stop {alias}", None, 0, None)
-                        mci(f"close {alias}", None, 0, None)
-                    except Exception:
-                        pass
-                    _remove_file(tmp_path)
+                step = max(256, int(sr * 0.05))
+                for pos in range(0, len(audio_np), step):
+                    if self._current_stop_event.is_set() or self._stop_event.is_set():
+                        break
+                    seg = audio_np[pos : pos + step]
+                    if self.on_audio_level is not None:
+                        self._emit_audio_level(self._chunk_rms_level(seg))
+                    stream.write(seg)
 
                 pending_future = next_future
                 if pending_future is None:
                     break
+
+            if stream is not None and not self._current_stop_event.is_set() and not self._stop_event.is_set():
+                tail = np.zeros(int(current_sr * 0.1), dtype="float32")
+                stream.write(tail)
+                stream.stop()
         finally:
-            if pending_future is not None:
-                if not pending_future.done():
-                    pending_future.cancel()
-                elif not pending_future.cancelled():
-                    try:
-                        leftover = pending_future.result()
-                        if leftover:
-                            _remove_file(leftover)
-                    except Exception:
-                        pass
+            self._emit_audio_level(0.0)
+            self._current_stream = None
+            if stream is not None:
+                try:
+                    if self._current_stop_event.is_set() or self._stop_event.is_set():
+                        stream.abort()
+                    stream.close()
+                except Exception:
+                    pass
+            if pending_future is not None and not pending_future.done():
+                pending_future.cancel()
             pool.shutdown(wait=False, cancel_futures=True)
 
     def _speak_silero(
@@ -603,7 +589,10 @@ class TextToSpeechEngine:
                 for i in range(0, len(audio_np), chunk_size):
                     if self._current_stop_event.is_set() or self._stop_event.is_set():
                         break
-                    stream.write(audio_np[i : i + chunk_size])
+                    seg = audio_np[i : i + chunk_size]
+                    if self.on_audio_level is not None:
+                        self._emit_audio_level(self._chunk_rms_level(seg))
+                    stream.write(seg)
 
                 # Небольшая естественная пауза между чанками (~50 мс)
                 if not is_last_chunk and not self._current_stop_event.is_set() and not self._stop_event.is_set():
@@ -619,6 +608,7 @@ class TextToSpeechEngine:
             if not self._current_stop_event.is_set() and not self._stop_event.is_set():
                 raise
         finally:
+            self._emit_audio_level(0.0)
             self._current_stream = None
             try:
                 if self._current_stop_event.is_set() or self._stop_event.is_set():
@@ -685,10 +675,9 @@ class TextToSpeechEngine:
             self._current_stop_event.clear()
 
             try:
-                eff_engine = str((override or {}).get("engine") or self.tts_engine or "edge_tts").strip().lower()
-                eff_voice = str((override or {}).get("voice") or self.tts_voice or "ru-RU-DmitryNeural").strip()
-                eff_rate = (override or {}).get("rate", self.tts_rate)
-                eff_pitch = (override or {}).get("pitch", self.tts_pitch)
+                eff_engine = str((override or {}).get("engine") or self.tts_engine or "gemini_tts").strip().lower()
+                eff_voice = str((override or {}).get("voice") or self.tts_voice or "Charon").strip()
+                eff_gmodel = str((override or {}).get("gemini_model") or self.tts_gemini_model or DEFAULT_GEMINI_TTS_MODEL).strip()
 
                 # Если _engine был замокан в тестах с интерфейсом .say()
                 if self._engine and hasattr(self._engine, "say"):
@@ -700,29 +689,15 @@ class TextToSpeechEngine:
                     self._engine.say(clean_text)
                     if hasattr(self._engine, "runAndWait"):
                         self._engine.runAndWait()
-                elif eff_engine == "custom_clone":
-                    logger.info("Слот custom_clone пока без подключённого GPU-сервера Qwen3-TTS; используется резервный синтез.")
-                    spoken = False
-                    if _is_edge_tts_available() and not self._current_stop_event.is_set():
-                        try:
-                            self._speak_edge_tts(clean_text, voice=eff_voice, rate=eff_rate, pitch=eff_pitch, on_start=on_start)
-                            spoken = True
-                        except Exception as ex:
-                            logger.warning(f"Edge TTS fallback из custom_clone не удался ({ex}), пробуем Silero.")
-                    if not spoken and not self._current_stop_event.is_set():
-                        if self._init_silero():
-                            self._speak_silero(clean_text, on_start=on_start)
-                        elif self._setup_sapi():
-                            self._speak_sapi(clean_text, on_start=on_start)
-                elif eff_engine == "edge_tts" and _is_edge_tts_available():
+                elif eff_engine == "gemini_tts":
                     try:
-                        self.last_backend_used = "edge_tts"
-                        self._speak_edge_tts(clean_text, voice=eff_voice, rate=eff_rate, pitch=eff_pitch, on_start=on_start)
+                        self.last_backend_used = "gemini_tts"
+                        self._speak_gemini_tts(clean_text, voice=eff_voice, model=eff_gmodel, on_start=on_start)
                         self.last_error = None
                     except Exception as ex:
-                        self.last_error = f"Edge TTS: {ex}"
+                        self.last_error = str(ex)
                         if not self._current_stop_event.is_set() and not self._stop_event.is_set():
-                            logger.warning(f"Ошибка Edge TTS ({ex}), автооткат на Silero 48 кГц для: {clean_text[:40]}")
+                            logger.warning(f"Сбой Gemini TTS ({ex}), автооткат на Silero 48 кГц.")
                             if self._init_silero():
                                 norm_text = normalize_text_for_speech(clean_text)
                                 if any("\u0400" <= c <= "\u04ff" for c in norm_text):
@@ -734,7 +709,9 @@ class TextToSpeechEngine:
                             elif self._setup_sapi():
                                 self.last_backend_used = "sapi"
                                 self._speak_sapi(clean_text, on_start=on_start)
-                elif eff_engine == "silero" or (self._backend == "silero" and self._silero_model):
+                elif eff_engine in ("silero", "custom_clone") or (self._backend == "silero" and self._silero_model):
+                    if eff_engine == "custom_clone":
+                        logger.info("Слот custom_clone пока без подключённого GPU-сервера Qwen3-TTS; используется Silero 48 кГц.")
                     if self._silero_model is None:
                         self._init_silero()
                     norm_text = normalize_text_for_speech(clean_text)
@@ -742,25 +719,32 @@ class TextToSpeechEngine:
                     if self._silero_model is not None and has_cyrillic:
                         try:
                             speaker_hint = eff_voice.lower() if eff_voice.lower() in SILERO_SPEAKERS else self.voice_name_hint
+                            self.last_backend_used = "silero"
                             self._speak_silero(norm_text, on_start=on_start, speaker_override=speaker_hint)
+                            self.last_error = None
                         except Exception as ex:
+                            self.last_error = f"Silero: {ex}"
                             if not self._current_stop_event.is_set() and not self._stop_event.is_set():
                                 logger.warning(f"Ошибка Silero ({ex}), fallback на SAPI для: {clean_text[:40]}")
                                 if self._setup_sapi():
+                                    self.last_backend_used = "sapi"
                                     self._speak_sapi(clean_text, on_start=on_start)
                     else:
                         if not self._current_stop_event.is_set() and not self._stop_event.is_set():
                             if self._setup_sapi():
+                                self.last_backend_used = "sapi"
                                 self._speak_sapi(clean_text, on_start=on_start)
                 else:
                     if not self._current_stop_event.is_set() and not self._stop_event.is_set():
                         if self._setup_sapi():
+                            self.last_backend_used = "sapi"
                             self._speak_sapi(clean_text, on_start=on_start)
 
             except Exception as ex:
                 logger.error(f"Ошибка воспроизведения речи: {ex}")
             finally:
                 self._is_speaking = False
+                self._emit_audio_level(0.0)
                 self._queue.task_done()
                 if on_finish and callable(on_finish):
                     try:
@@ -816,9 +800,6 @@ class TextToSpeechEngine:
 
         self._current_stop_event.set()
 
-        # Windows MCI останавливает и закрывает свой alias внутри рабочего потока
-        # по флагу _current_stop_event (вызов из чужого потока в winmm не надёжен).
-
         # Если воспроизводит sounddevice
         if hasattr(self, "_current_stream") and self._current_stream is not None:
             try:
@@ -847,6 +828,7 @@ class TextToSpeechEngine:
                 logger.debug(f"TTS: ошибка остановки pyttsx3 engine: {e}")
 
         self._is_speaking = False
+        self._emit_audio_level(0.0)
 
     @property
     def is_speaking(self) -> bool:

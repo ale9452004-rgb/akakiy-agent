@@ -7,7 +7,7 @@
   let ws = null;
   let state = null;
   let currentView = "home";
-  let pendingImageB64 = null;
+  let pendingAttachments = [];
   let activeConfirmId = null;
   let settingsInitialized = false;
   let settingsDirty = false;
@@ -21,7 +21,6 @@
     { cmd: "/flashcards", desc: "HTML флэш-карточки", send: "сделай флэш-карточки по английскому" },
     { cmd: "/excel", desc: "Создать Excel-таблицу", send: "создай excel таблицу расходов" },
     { cmd: "/expenses", desc: "Показать расходы", send: "покажи расходы" },
-    { cmd: "/pomodoro", desc: "Старт / пауза Pomodoro", action: "pomodoro" },
     { cmd: "/settings", desc: "Настройки и Cloud LLM", nav: "settings" },
     { cmd: "/tasks", desc: "Экран задач", nav: "tasks" },
   ];
@@ -35,7 +34,6 @@
     { label: "Перейти: Списки", nav: "lists" },
     { label: "Перейти: Долговременная память", nav: "memory" },
     { label: "Перейти: Настройки (Cloud LLM / DPAPI)", nav: "settings" },
-    { label: "Действие: Старт / пауза Pomodoro", action: "pomodoro" },
     { label: "Действие: Сделать скриншот", send: "сделай скриншот" },
     { label: "Действие: Сводка дня", send: "сводка дня" },
     { label: "Действие: Выгрузить модели VRAM", action: "power_off" },
@@ -74,9 +72,14 @@
   };
 
   const TTS_VOICE_OPTIONS = {
-    edge_tts: [
-      { value: "ru-RU-DmitryNeural", label: "Дмитрий — мужской, живой (Edge)" },
-      { value: "ru-RU-SvetlanaNeural", label: "Светлана — женский, живой (Edge)" },
+    gemini_tts: [
+      { value: "Charon", label: "Charon — глубокий мужской (Джарвис)" },
+      { value: "Orus", label: "Orus — спокойный уверенный мужской" },
+      { value: "Puck", label: "Puck — живой энергичный мужской" },
+      { value: "Fenrir", label: "Fenrir — выразительный мужской" },
+      { value: "Kore", label: "Kore — спокойный женский" },
+      { value: "Aoede", label: "Aoede — мягкий женский" },
+      { value: "Zephyr", label: "Zephyr — лёгкий яркий женский" },
     ],
     silero: [
       { value: "eugene", label: "Eugene — мужской спокойный (48 кГц)" },
@@ -86,7 +89,7 @@
       { value: "kseniya", label: "Kseniya — женский нейтральный (48 кГц)" },
     ],
     custom_clone: [
-      { value: "ru-RU-DmitryNeural", label: "Слот клонирования (временно: Дмитрий)" },
+      { value: "eugene", label: "Слот клонирования (временно: Eugene)" },
     ],
     sapi: [
       { value: "Microsoft Pavel", label: "Microsoft Pavel (системный SAPI)" },
@@ -96,7 +99,7 @@
   function populateTtsVoices(engine, selectedVoice) {
     const sel = $("set-tts-voice");
     if (!sel) return;
-    const opts = TTS_VOICE_OPTIONS[engine] || TTS_VOICE_OPTIONS.edge_tts;
+    const opts = TTS_VOICE_OPTIONS[engine] || TTS_VOICE_OPTIONS.gemini_tts;
     clear(sel);
     for (const o of opts) {
       sel.appendChild(el("option", { value: o.value }, o.label));
@@ -106,12 +109,12 @@
     const pill = $("tts-engine-pill");
     if (pill) {
       const labels = {
-        edge_tts: "Edge TTS",
+        gemini_tts: "Gemini TTS",
         silero: "Silero 48 кГц",
         custom_clone: "Слот клона",
         sapi: "Windows SAPI",
       };
-      pill.textContent = labels[engine] || engine;
+      pill.textContent = labels[engine] || "Gemini TTS";
     }
   }
 
@@ -146,53 +149,6 @@
   }
   updateClock();
   setInterval(updateClock, 1000);
-
-  // ==================== POMODORO В ТОП-БАРЕ ====================
-  const pomo = { mode: "work", total: 25 * 60, left: 25 * 60, running: false, timer: null };
-
-  function renderPomo() {
-    const m = String(Math.floor(pomo.left / 60)).padStart(2, "0");
-    const s = String(pomo.left % 60).padStart(2, "0");
-    $("pomo-time").textContent = `${m}:${s}`;
-    $("pomo-mode-lbl").textContent = pomo.mode === "work" ? "POMODORO" : "ПЕРЕРЫВ";
-    $("pomo-toggle").textContent = pomo.running ? "⏸" : "▶";
-    const dot = $("pomo-dot");
-    if (dot) dot.className = `pill-dot ${pomo.running ? "amber" : "cyan"}`;
-  }
-
-  function togglePomo() {
-    if (pomo.running) {
-      pomo.running = false;
-      clearInterval(pomo.timer);
-      pomo.timer = null;
-    } else {
-      pomo.running = true;
-      pomo.timer = setInterval(() => {
-        if (pomo.left > 0) {
-          pomo.left -= 1;
-          renderPomo();
-        } else {
-          pomo.running = false;
-          clearInterval(pomo.timer);
-          pomo.timer = null;
-          renderPomo();
-          showToast("amber", "POMODORO", pomo.mode === "work" ? "Фокус-сессия завершена! Сделайте перерыв." : "Перерыв окончен — можно продолжать.");
-        }
-      }, 1000);
-    }
-    renderPomo();
-  }
-
-  function cyclePomoMode() {
-    clearInterval(pomo.timer);
-    pomo.timer = null;
-    pomo.running = false;
-    pomo.mode = pomo.mode === "work" ? "break" : "work";
-    pomo.total = pomo.mode === "work" ? 25 * 60 : 5 * 60;
-    pomo.left = pomo.total;
-    renderPomo();
-  }
-  renderPomo();
 
   // ==================== ТЕЛЕМЕТРИЯ ====================
   const RING_CIRC = 2 * Math.PI * 34;
@@ -232,9 +188,22 @@
       success: "ГОТОВО",
       error: "СБОЙ",
     };
+    const titleMap = {
+      idle: "NEURAL CORE // ACTIVE",
+      listening: "AUDIO INPUT // LISTENING",
+      thinking: "SYNAPSE // THINKING",
+      working: "EXECUTOR // WORKING",
+      speaking: "VOCAL SYNTH // SPEAKING",
+      success: "TASK COMPLETE // OK",
+      error: "SYSTEM ALERT // ERROR",
+    };
     const label = text || map[st] || st.toUpperCase();
     $("top-status-text").textContent = `● ${label}`;
     $("core-state-label").textContent = label;
+    const stage = document.querySelector(".core-stage");
+    if (stage) stage.setAttribute("data-state", st);
+    const callTitle = $("core-callout-title");
+    if (callTitle) callTitle.textContent = titleMap[st] || "NEURAL CORE // ACTIVE";
     const callSub = $("core-callout-sub");
     if (callSub) callSub.textContent = `SYNC: 98.4% • ${label}`;
     if (window.AkakiyCoreHUD) window.AkakiyCoreHUD.setState(st);
@@ -314,14 +283,36 @@
 
   function appendChatBubble(msg) {
     const feed = $("chat-feed");
-    const cls = `chat-msg ${msg.role === "user" ? "user" : ""} ${msg.is_error ? "error" : ""}`;
+    const isUser = msg.role === "user";
+    const cls = `chat-msg ${isUser ? "user" : "assistant"} ${msg.is_error ? "error" : ""}`;
     const card = el("div", { class: cls });
     const meta = el("div", { class: "msg-meta" });
     meta.appendChild(el("strong", {}, msg.author || "Акакий"));
     if (msg.badge) meta.appendChild(el("span", { class: "msg-badge" }, msg.badge));
     meta.appendChild(el("span", {}, msg.time || ""));
+    if (!isUser && msg.text && window.AkakiyMarkdown && window.AkakiyMarkdown.copyText) {
+      const copyBtn = el("button", { type: "button", class: "msg-copy-btn", title: "Копировать ответ" }, "Копировать");
+      copyBtn.addEventListener("click", () => window.AkakiyMarkdown.copyText(String(msg.text || ""), copyBtn, "Копировать"));
+      meta.appendChild(copyBtn);
+    }
     card.appendChild(meta);
-    card.appendChild(el("div", {}, msg.text || ""));
+
+    if (Array.isArray(msg.attachments) && msg.attachments.length) {
+      const attRow = el("div", { class: "msg-attachments" });
+      for (const att of msg.attachments) {
+        const icon = att.kind === "image" ? "🖼" : "📄";
+        attRow.appendChild(el("span", { class: "attach-badge" }, `${icon} ${att.name || "файл"}`));
+      }
+      card.appendChild(attRow);
+    }
+
+    if (!isUser && window.AkakiyMarkdown && window.AkakiyMarkdown.render) {
+      const body = el("div", { class: "md-body" });
+      window.AkakiyMarkdown.render(body, msg.text || "");
+      card.appendChild(body);
+    } else {
+      card.appendChild(el("div", { class: "chat-plain" }, msg.text || ""));
+    }
 
     if (Array.isArray(msg.artifacts) && msg.artifacts.length) {
       const grid = el("div", { class: "artifact-grid" });
@@ -574,9 +565,10 @@
     keyBadge.classList.toggle("missing", !s.has_cloud_key);
     const delBtn = $("btn-delete-cloud-key");
     if (delBtn) delBtn.disabled = !s.has_cloud_key;
-    const ttsEngine = s.tts_engine || "edge_tts";
+    const ttsEngine = TTS_VOICE_OPTIONS[s.tts_engine] ? s.tts_engine : "gemini_tts";
     if ($("set-tts-engine")) $("set-tts-engine").value = ttsEngine;
-    populateTtsVoices(ttsEngine, s.tts_voice || "ru-RU-DmitryNeural");
+    populateTtsVoices(ttsEngine, s.tts_voice || "Charon");
+    if ($("set-tts-gemini-model")) $("set-tts-gemini-model").value = s.tts_gemini_model || "gemini-2.5-flash-preview-tts";
     if ($("set-tts-rate")) $("set-tts-rate").value = s.tts_rate || "+0%";
     if ($("set-tts-pitch")) $("set-tts-pitch").value = s.tts_pitch || "+0Hz";
     if ($("set-tts-ref-audio")) $("set-tts-ref-audio").value = s.tts_ref_audio || "";
@@ -621,20 +613,79 @@
     for (const l of snap.logs || []) appendLogLine(l);
   }
 
-  // ==================== COMMAND BAR / SLASH / CTRL+V ====================
+  // ==================== COMMAND BAR / ФАЙЛЫ / SLASH / CTRL+V ====================
+  const ALLOWED_ATTACH_RE = /\.(png|jpe?g|webp|gif|bmp|pdf|docx|txt|md|csv|json|py|js|html|css|log|xlsx|pptx|xml|yaml|yml|zip)$/i;
+  const MAX_ATTACH_BYTES = 15 * 1024 * 1024;
+
+  function renderPendingAttachments() {
+    const bar = $("attached-files-bar");
+    if (!bar) return;
+    clear(bar);
+    if (!pendingAttachments.length) {
+      bar.hidden = true;
+      return;
+    }
+    pendingAttachments.forEach((att, idx) => {
+      const chip = el("div", { class: "attach-badge", title: att.name });
+      const icon = att.isImage ? "🖼 " : "📄 ";
+      chip.appendChild(el("span", {}, `${icon}${att.name}`));
+      const rm = el("button", { type: "button", "aria-label": `Убрать ${att.name}` }, "×");
+      rm.addEventListener("click", () => {
+        pendingAttachments.splice(idx, 1);
+        renderPendingAttachments();
+      });
+      chip.appendChild(rm);
+      bar.appendChild(chip);
+    });
+    bar.hidden = false;
+  }
+
+  function addFilesToAttachments(fileList) {
+    const files = Array.from(fileList || []);
+    for (const file of files) {
+      if (pendingAttachments.length >= 6) {
+        showToast("amber", "Лимит вложений", "Можно прикрепить до 6 файлов за один запрос.");
+        break;
+      }
+      const isImage = Boolean(file.type && file.type.startsWith("image/"));
+      if (!isImage && !ALLOWED_ATTACH_RE.test(file.name || "")) {
+        showToast("error", "Файл не поддерживается", `Формат «${file.name}» нельзя прикрепить.`);
+        continue;
+      }
+      if (file.size > MAX_ATTACH_BYTES) {
+        showToast("error", "Файл слишком большой", `${file.name} превышает 15 МБ.`);
+        continue;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const fname = file.name || (isImage ? "screenshot.png" : "file.txt");
+        pendingAttachments.push({ name: fname, data_b64: String(reader.result || ""), isImage });
+        renderPendingAttachments();
+        if (!$("cmd-input").value.trim()) {
+          $("cmd-input").value = isImage ? "опиши что на картинке" : "изучи прикреплённый файл";
+        }
+      };
+      reader.readAsDataURL(file);
+    }
+  }
+
   function submitCommand(rawText) {
     const text = String(rawText || "").trim();
-    if (!text) return;
+    if (!text && !pendingAttachments.length) return;
     hideSlashMenu();
-    send("chat_send", { text, clipboard_image_b64: pendingImageB64 });
+    send("chat_send", {
+      text,
+      attachments: pendingAttachments.map((a) => ({ name: a.name, data_b64: a.data_b64 })),
+    });
     clearAttachment();
     $("cmd-input").value = "";
     if (currentView === "home") showView("chat");
   }
 
   function clearAttachment() {
-    pendingImageB64 = null;
-    $("attached-img-badge").hidden = true;
+    pendingAttachments = [];
+    renderPendingAttachments();
+    if ($("inp-chat-file")) $("inp-chat-file").value = "";
   }
 
   function hideSlashMenu() {
@@ -656,7 +707,6 @@
           hideSlashMenu();
           $("cmd-input").value = "";
           if (item.nav) showView(item.nav);
-          else if (item.action === "pomodoro") togglePomo();
           else if (item.send) submitCommand(item.send);
         },
       });
@@ -683,7 +733,6 @@
         onclick: () => {
           paletteDlg.close();
           if (item.nav) showView(item.nav);
-          else if (item.action === "pomodoro") togglePomo();
           else if (item.action === "power_off") send("power_off_models");
           else if (item.send) submitCommand(item.send);
         },
@@ -778,10 +827,6 @@
     askLocalConfirm("Удалить все списки?", `Будут удалены все списки и их пункты (${cnt} шт.). Действие необратимо.`, () => send("lists_clear"));
   });
 
-  $("pomo-toggle").addEventListener("click", (e) => { e.stopPropagation(); togglePomo(); });
-  $("pomo-mode").addEventListener("click", (e) => { e.stopPropagation(); cyclePomoMode(); });
-  $("pomodoro-box").addEventListener("click", togglePomo);
-
   $("btn-send").addEventListener("click", () => submitCommand($("cmd-input").value));
   $("cmd-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); submitCommand($("cmd-input").value); }
@@ -790,24 +835,42 @@
   $("cmd-input").addEventListener("input", (e) => updateSlashMenu(e.target.value));
   $("cmd-input").addEventListener("paste", (e) => {
     const items = (e.clipboardData && e.clipboardData.items) || [];
+    const pastedFiles = [];
     for (const it of items) {
-      if (it.type && it.type.startsWith("image/")) {
-        const file = it.getAsFile();
-        if (!file) continue;
-        const reader = new FileReader();
-        reader.onload = () => {
-          pendingImageB64 = String(reader.result || "");
-          $("attached-img-name").textContent = file.name || "Скриншот из буфера";
-          $("attached-img-badge").hidden = false;
-          if (!$("cmd-input").value.trim()) $("cmd-input").value = "опиши что на картинке";
-        };
-        reader.readAsDataURL(file);
-        e.preventDefault();
-        break;
+      if (it.kind === "file") {
+        const f = it.getAsFile();
+        if (f) pastedFiles.push(f);
       }
     }
+    if (pastedFiles.length) {
+      addFilesToAttachments(pastedFiles);
+      e.preventDefault();
+    }
   });
-  $("attached-img-clear").addEventListener("click", clearAttachment);
+  if ($("btn-attach") && $("inp-chat-file")) {
+    $("btn-attach").addEventListener("click", () => $("inp-chat-file").click());
+    $("inp-chat-file").addEventListener("change", (e) => {
+      addFilesToAttachments(e.target.files);
+      e.target.value = "";
+    });
+  }
+  for (const dropTarget of [$("command-bar-wrap"), $("view-chat")]) {
+    if (!dropTarget) continue;
+    dropTarget.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      if ($("command-bar-wrap")) $("command-bar-wrap").classList.add("drag-over");
+    });
+    dropTarget.addEventListener("dragleave", () => {
+      if ($("command-bar-wrap")) $("command-bar-wrap").classList.remove("drag-over");
+    });
+    dropTarget.addEventListener("drop", (e) => {
+      e.preventDefault();
+      if ($("command-bar-wrap")) $("command-bar-wrap").classList.remove("drag-over");
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        addFilesToAttachments(e.dataTransfer.files);
+      }
+    });
+  }
 
   $("palette-close").addEventListener("click", () => paletteDlg.close());
   $("palette-input").addEventListener("input", (e) => renderPaletteResults(e.target.value));
@@ -868,20 +931,22 @@
       allow_network_tools: $("set-net-tools").checked,
       notification_sound: $("set-sound").checked,
       speak_reminders: $("set-tts").checked,
-      tts_engine: $("set-tts-engine") ? $("set-tts-engine").value : "edge_tts",
-      tts_voice: $("set-tts-voice") ? $("set-tts-voice").value : "ru-RU-DmitryNeural",
+      tts_engine: $("set-tts-engine") ? $("set-tts-engine").value : "gemini_tts",
+      tts_voice: $("set-tts-voice") ? $("set-tts-voice").value : "Charon",
       tts_rate: $("set-tts-rate") ? $("set-tts-rate").value : "+0%",
       tts_pitch: $("set-tts-pitch") ? $("set-tts-pitch").value : "+0Hz",
+      tts_gemini_model: $("set-tts-gemini-model") ? $("set-tts-gemini-model").value : "gemini-2.5-flash-preview-tts",
       tts_ref_audio: $("set-tts-ref-audio") ? $("set-tts-ref-audio").value.trim() : "",
       tts_ref_text: $("set-tts-ref-text") ? $("set-tts-ref-text").value.trim() : "",
     };
   }
   function collectTtsPayload() {
     return {
-      tts_engine: $("set-tts-engine") ? $("set-tts-engine").value : "edge_tts",
-      tts_voice: $("set-tts-voice") ? $("set-tts-voice").value : "ru-RU-DmitryNeural",
+      tts_engine: $("set-tts-engine") ? $("set-tts-engine").value : "gemini_tts",
+      tts_voice: $("set-tts-voice") ? $("set-tts-voice").value : "Charon",
       tts_rate: $("set-tts-rate") ? $("set-tts-rate").value : "+0%",
       tts_pitch: $("set-tts-pitch") ? $("set-tts-pitch").value : "+0Hz",
+      tts_gemini_model: $("set-tts-gemini-model") ? $("set-tts-gemini-model").value : "gemini-2.5-flash-preview-tts",
       tts_ref_audio: $("set-tts-ref-audio") ? $("set-tts-ref-audio").value.trim() : "",
       tts_ref_text: $("set-tts-ref-text") ? $("set-tts-ref-text").value.trim() : "",
     };
@@ -895,7 +960,7 @@
       saveTtsImmediately();
     });
   }
-  for (const tid of ["set-tts-voice", "set-tts-rate", "set-tts-pitch", "set-tts-ref-text"]) {
+  for (const tid of ["set-tts-voice", "set-tts-rate", "set-tts-pitch", "set-tts-gemini-model", "set-tts-ref-text"]) {
     const node = $(tid);
     if (node) node.addEventListener("change", saveTtsImmediately);
   }

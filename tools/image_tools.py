@@ -779,24 +779,76 @@ def inspect_image(
     from tools.settings import get_app_settings
 
     try:
-        cfg_model = getattr(get_app_settings(), "vision_model", None)
+        settings_obj = get_app_settings()
+        cfg_model = getattr(settings_obj, "vision_model", None)
+        llm_mode = str(getattr(settings_obj, "llm_mode", "local_only") or "local_only").strip().lower()
+        cloud_allow_files = bool(getattr(settings_obj, "cloud_allow_files", False))
+        cloud_model_name = str(getattr(settings_obj, "cloud_model", "") or "").strip()
     except Exception:
         cfg_model = None
+        llm_mode = "local_only"
+        cloud_allow_files = False
+        cloud_model_name = ""
     vision_model = (
         cfg_model.strip()
         if isinstance(cfg_model, str) and cfg_model.strip()
         else DEFAULT_VISION_MODEL
     )
 
-    ollama_mgr = get_ollama_manager()
-    avail, avail_msg = ollama_mgr.check_vision_model_available(vision_model)
-    if not avail:
-        return {
-            "success": False,
-            "error": avail_msg,
-            "missing_vision_model": vision_model,
-            "image_path": target_path,
-        }
+    bound_ai = getattr(agent, "ai", None) if agent is not None else None
+    has_hybrid_cloud = False
+    try:
+        from tools.cloud_llm import HybridLLMClient, OpenAICompatibleClient
+        has_hybrid_cloud = isinstance(bound_ai, HybridLLMClient) and bound_ai.cloud_client is not None
+        uses_cloud_vision = isinstance(bound_ai, OpenAICompatibleClient) or (
+            has_hybrid_cloud and llm_mode == "cloud_only"
+        )
+    except Exception:
+        uses_cloud_vision = False
+
+    cloud_vision_approved = False
+    if not uses_cloud_vision:
+        ollama_mgr = get_ollama_manager()
+        avail, avail_msg = ollama_mgr.check_vision_model_available(vision_model)
+        if not avail:
+            # В гибридных режимах предлагаем разово отправить картинку в облачный Vision API
+            if has_hybrid_cloud:
+                if cloud_allow_files:
+                    cloud_vision_approved = True
+                else:
+                    try:
+                        from tools.dispatcher import get_confirmation_handler, is_cloud_consent_granted
+                        from tools.permissions import get_permission_manager
+                        if is_cloud_consent_granted():
+                            cloud_vision_approved = True
+                        else:
+                            handler = get_confirmation_handler() or get_permission_manager().get_confirmation_handler()
+                            if handler is not None:
+                                ok_consent = handler("cloud_vision_consent", {
+                                    "действие": "Отправить изображение в облачный Vision API",
+                                    "модель": cloud_model_name or getattr(bound_ai.cloud_client, "model", "cloud"),
+                                    "файл": Path(target_path).name,
+                                    "причина": f"Локальная Ollama ({vision_model}) не запущена",
+                                })
+                                if isinstance(ok_consent, str):
+                                    ok_consent = ok_consent.strip().lower() in ("да", "д", "yes", "y", "true", "1")
+                                if ok_consent:
+                                    cloud_vision_approved = True
+                                else:
+                                    return {
+                                        "success": False,
+                                        "error": "Пользователь отклонил отправку изображения в облачный Vision API.",
+                                        "image_path": target_path,
+                                    }
+                    except Exception:
+                        pass
+            if not cloud_vision_approved:
+                return {
+                    "success": False,
+                    "error": avail_msg,
+                    "missing_vision_model": vision_model,
+                    "image_path": target_path,
+                }
 
     img_width: Optional[int] = None
     img_height: Optional[int] = None
@@ -807,8 +859,15 @@ def inspect_image(
     except Exception:
         pass
 
-    bound_ai = getattr(agent, "ai", None) if agent is not None else None
-    client = bound_ai if isinstance(bound_ai, OllamaClient) else OllamaClient()
+    is_cloud_call = bool(uses_cloud_vision or cloud_vision_approved)
+    if cloud_vision_approved and has_hybrid_cloud:
+        client = bound_ai.cloud_client
+    elif uses_cloud_vision or isinstance(bound_ai, OllamaClient):
+        client = bound_ai
+    else:
+        client = OllamaClient()
+    call_model = None if is_cloud_call else vision_model
+    reported_model = (cloud_model_name or getattr(client, "model", "cloud")) if is_cloud_call else vision_model
 
     try:
         if return_bbox:
@@ -853,7 +912,7 @@ def inspect_image(
             res = client.send_vision_query(
                 prompt=vision_prompt,
                 images=target_path,
-                model=vision_model,
+                model=call_model,
                 response_format=bbox_schema,
                 think=False,
                 options={"num_predict": 512, "temperature": 0.1},
@@ -902,7 +961,7 @@ def inspect_image(
             return {
                 "success": True,
                 "image_path": target_path,
-                "vision_model": vision_model,
+                "vision_model": reported_model,
                 "answer": answer_text or "Анализ изображения выполнен.",
                 "width": img_width,
                 "height": img_height,
@@ -927,7 +986,7 @@ def inspect_image(
             res = client.send_vision_query(
                 prompt=vision_prompt,
                 images=target_path,
-                model=vision_model,
+                model=call_model,
                 response_format=qa_schema,
                 think=False,
                 options={"num_predict": 512, "temperature": 0.1},
@@ -941,13 +1000,13 @@ def inspect_image(
             if not answer_text:
                 return {
                     "success": False,
-                    "error": f"Vision-модель '{vision_model}' вернула пустой ответ.",
+                    "error": f"Vision-модель '{reported_model}' вернула пустой ответ.",
                     "image_path": target_path,
                 }
             return {
                 "success": True,
                 "image_path": target_path,
-                "vision_model": vision_model,
+                "vision_model": reported_model,
                 "answer": answer_text,
                 "width": img_width,
                 "height": img_height,
@@ -958,7 +1017,7 @@ def inspect_image(
     except Exception as e:
         return {
             "success": False,
-            "error": f"Ошибка при анализе изображения через Vision-модель '{vision_model}': {e}",
+            "error": f"Ошибка при анализе изображения через Vision-модель '{reported_model}': {e}",
             "image_path": target_path,
-            "vision_model": vision_model,
+            "vision_model": reported_model,
         }

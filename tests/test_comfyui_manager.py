@@ -355,6 +355,53 @@ class TestComfyUIManager(unittest.TestCase):
         self.assertEqual(item[0], "comfyui_status")
         self.assertEqual(item[1], (True, "Готов"))
 
+    # =========================================================================
+    # Сценарий 15: Автозапуск ComfyUI по требованию из ImageAgent
+    # =========================================================================
+    @patch("tools.agents.image.ComfyUIClient.is_available")
+    def test_scenario_15_on_demand_autostart(self, mock_available):
+        """Если ComfyUI не запущен, ImageAgent сам вызывает comfy_mgr.ensure_running() для своего base_url."""
+        from tools.agents.image import ImageAgent
+        from tools.agents.base import AgentContext
+
+        mock_available.side_effect = [False, True, True]
+        agent = ImageAgent(base_url="http://127.0.0.1:8188")
+
+        with patch("infrastructure.comfyui_manager.get_comfyui_manager") as mock_get_mgr:
+            mock_mgr = MagicMock()
+            mock_mgr.base_url = "http://127.0.0.1:8188"
+            mock_mgr.is_starting.return_value = False
+            mock_mgr.ensure_running.return_value = (True, "OK")
+            mock_get_mgr.return_value = mock_mgr
+
+            with patch.object(agent.client, "queue_prompt", return_value={"prompt_id": "p2"}), \
+                 patch.object(agent.client, "get_history", return_value={"status": {"completed": True}, "outputs": {"7": {"images": [{"filename": "out.png"}]}}}), \
+                 patch.object(agent.client, "view_image", return_value=b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x04\x00\x00\x00\x04\x00\x08\x06\x00\x00\x00"), \
+                 patch.object(agent.client, "free_memory", return_value=True), \
+                 patch.object(agent.vram_manager, "prepare_for_image_generation", return_value={"success": True}):
+                res = agent.run(AgentContext(task="кот"))
+                self.assertTrue(res.success, f"Ожидался успех после автозапуска, получено: {res.error}")
+                mock_mgr.ensure_running.assert_called_once()
+
+    @patch("tools.agents.image.ComfyUIClient.is_available", return_value=False)
+    def test_scenario_16_on_demand_autostart_failure(self, mock_available):
+        """Если автозапуск ComfyUI не удался — возвращается понятная ошибка с причиной."""
+        from tools.agents.image import ImageAgent
+        from tools.agents.base import AgentContext
+
+        agent = ImageAgent(base_url="http://127.0.0.1:8188")
+        with patch("infrastructure.comfyui_manager.get_comfyui_manager") as mock_get_mgr:
+            mock_mgr = MagicMock()
+            mock_mgr.base_url = "http://127.0.0.1:8188"
+            mock_mgr.is_starting.return_value = False
+            mock_mgr.ensure_running.return_value = (False, "таймаут запуска")
+            mock_get_mgr.return_value = mock_mgr
+
+            res = agent.run(AgentContext(task="кот"))
+            self.assertFalse(res.success)
+            self.assertIn("недоступен", res.error)
+            self.assertIn("таймаут запуска", res.error)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -101,7 +101,14 @@ class TestImageAgentUnit(unittest.TestCase):
 
     def test_server_unavailable_fails_gracefully(self):
         """При недоступности сервера возвращается понятный fail без падения."""
-        with patch.object(self.agent.client, "is_available", return_value=False):
+        with patch.object(self.agent.client, "is_available", return_value=False), \
+             patch("infrastructure.comfyui_manager.get_comfyui_manager") as mock_get_mgr:
+            mock_mgr = MagicMock()
+            mock_mgr.base_url = self.agent.base_url
+            mock_mgr.is_starting.return_value = False
+            mock_mgr.ensure_running.return_value = (False, "ComfyUI не запущен")
+            mock_get_mgr.return_value = mock_mgr
+
             ctx = AgentContext(task="Котик на Марсе")
             res = self.agent.run(ctx)
 

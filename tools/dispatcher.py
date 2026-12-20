@@ -4,6 +4,12 @@ from tools.registry import get_tool
 
 
 _bound_permission_manager = contextvars.ContextVar("_bound_permission_manager", default=None)
+_cloud_consent_granted = contextvars.ContextVar("_cloud_consent_granted", default=False)
+
+
+def is_cloud_consent_granted() -> bool:
+    """Возвращает True, если пользователь явно подтвердил отправку данных в облако для текущего вызова."""
+    return bool(_cloud_consent_granted.get())
 
 
 @contextmanager
@@ -210,8 +216,16 @@ def dispatch(tool_name, **kwargs):
                     "error": "Пользователь отменил выполнение."
                 }
 
+    consent_token = None
+    if needs_confirm and tool_name == "inspect_image":
+        consent_token = _cloud_consent_granted.set(True)
     try:
-        result = function(**kwargs)
+        try:
+            result = function(**kwargs)
+        finally:
+            if consent_token is not None:
+                _cloud_consent_granted.reset(consent_token)
+                consent_token = None
 
         if _action_observer:
             try:
