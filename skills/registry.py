@@ -132,12 +132,13 @@ class SkillRegistry:
 # Загрузка встроенных навыков и синглтон
 # =============================================================================
 
-def load_builtin_skills(registry: Optional[SkillRegistry] = None) -> SkillRegistry:
+def load_builtin_skills(registry: Optional[SkillRegistry] = None, include_extended: bool = False) -> SkillRegistry:
     """
     Инициализирует и регистрирует стандартные встроенные навыки Акакия:
     - project (работа с кодовой базой и файлами проекта)
     - memory (управление долговременной памятью)
     - household (бытовой ассистент: задачи, напоминания, заметки, списки)
+    При include_extended=True дополнительно подключает study и system.
     """
     reg = registry if registry is not None else SkillRegistry()
 
@@ -150,6 +151,19 @@ def load_builtin_skills(registry: Optional[SkillRegistry] = None) -> SkillRegist
     reg.register(MemorySkill())
     reg.register(HouseholdSkill())
 
+    if include_extended:
+        load_extended_skills(reg)
+
+    return reg
+
+
+def load_extended_skills(registry: Optional[SkillRegistry] = None) -> SkillRegistry:
+    """Подключает расширенные прикладные навыки (study, system)."""
+    reg = registry if registry is not None else get_skill_registry()
+    from skills.study import StudySkill
+    from skills.system import SystemSkill
+    reg.register(StudySkill())
+    reg.register(SystemSkill())
     return reg
 
 

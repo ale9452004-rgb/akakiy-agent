@@ -25,6 +25,30 @@ from tools.image_context import ImageContextTracker
 from tools.prompt_compiler import BASE_NEGATIVE_PROMPT, PromptCompiler, translate_prompt_to_sdxl_tags
 
 _CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
+_ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+
+
+def _validate_image_file_path(raw_path: str) -> Optional[str]:
+    """
+    Проверяет безопасность пути к файлу изображения:
+    запрещает доступ к защищённым системным файлам, '..' и не-изображениям.
+    Возвращает сообщение об ошибке или None, если путь допустим.
+    """
+    cand = str(raw_path or "").strip()
+    if not cand:
+        return "Путь к изображению не может быть пустым."
+    from tools.permissions import get_permission_manager
+    if get_permission_manager()._is_protected_file(cand):
+        return f"Доступ запрещён: защищённый файл ({cand})."
+    try:
+        p = Path(cand)
+        if ".." in p.parts:
+            return f"Доступ запрещён: недопустимый обход каталогов в пути ({cand})."
+        if p.suffix.lower() not in _ALLOWED_IMAGE_EXTENSIONS:
+            return f"Неподдерживаемый формат файла изображения '{p.suffix or 'без расширения'}': {cand}"
+    except Exception as exc:
+        return f"Некорректный путь к файлу '{cand}': {exc}"
+    return None
 
 _active_agent_var: ContextVar[Optional[Any]] = ContextVar("akakiy_active_image_agent", default=None)
 _fallback_image_context: Optional[ImageContextTracker] = None
@@ -254,6 +278,9 @@ def edit_image(
     source_path: Optional[str] = None
     if target_image_path:
         cand = str(target_image_path).strip()
+        path_err = _validate_image_file_path(cand)
+        if path_err:
+            return {"success": False, "error": path_err}
         if not os.path.isfile(cand):
             return {
                 "success": False,
@@ -331,11 +358,15 @@ def edit_image(
         eff_negative = _merge_negative_prompts(negative_prompt, plan.compiled_negative)
 
     clean_mask_path = str(mask_path).strip() if mask_path else None
-    if clean_mask_path and not os.path.isfile(clean_mask_path):
-        return {
-            "success": False,
-            "error": f"Файл маски не найден на диске: {clean_mask_path}",
-        }
+    if clean_mask_path:
+        mask_err = _validate_image_file_path(clean_mask_path)
+        if mask_err:
+            return {"success": False, "error": mask_err}
+        if not os.path.isfile(clean_mask_path):
+            return {
+                "success": False,
+                "error": f"Файл маски не найден на диске: {clean_mask_path}",
+            }
 
     norm_bbox: Optional[List[float]] = None
     if raw_target_bbox is not None and not clean_mask_path:
@@ -363,19 +394,31 @@ def edit_image(
         min_masked_denoise = 0.94 if eff_edit_type in ("replace", "remove") else 0.90
         eff_denoise = max(eff_denoise, min_masked_denoise)
 
+    use_pillow_fast = (
+        plan.recommended_mode == "pillow"
+        and not clean_mask_path
+        and raw_target_bbox is None
+        and not (control_type and str(control_type).strip())
+        and req_type in ("", "general", "auto", "pillow")
+    )
+
     subagent_kwargs: Dict[str, Any] = {
         "action": "edit",
-        "edit_type": eff_edit_type,
+        "edit_type": "pillow" if use_pillow_fast else eff_edit_type,
         "edit_instruction": clean_instr,
         "source_image_path": source_path,
         "negative_prompt": eff_negative,
-        "denoise": eff_denoise,
+        "denoise": 0.0 if use_pillow_fast else eff_denoise,
         "what_to_change": plan.what_to_change,
         "what_to_keep": plan.what_to_keep,
         "skip_compile": True,
         "feather": eff_feather,
         "invert_mask": eff_invert_mask,
     }
+    if use_pillow_fast and getattr(plan, "pillow_op", None):
+        subagent_kwargs["recommended_mode"] = "pillow"
+        subagent_kwargs["pillow_op"] = plan.pillow_op
+        subagent_kwargs["pillow_params"] = dict(getattr(plan, "pillow_params", {}) or {})
     if clean_mask_path:
         subagent_kwargs["mask_path"] = clean_mask_path
     elif norm_bbox is not None:
@@ -507,6 +550,10 @@ def select_image(file_path: str, prompt: Optional[str] = None) -> Dict[str, Any]
     """
     Устанавливает указанный файл PNG как текущее активное изображение для последующих правок.
     """
+    path_err = _validate_image_file_path(file_path)
+    if path_err:
+        return {"success": False, "error": path_err}
+
     agent = get_bound_image_agent()
     tracker = _resolve_context_tracker(agent)
 
@@ -527,6 +574,82 @@ def select_image(file_path: str, prompt: Optional[str] = None) -> Dict[str, Any]
         "active_image_path": entry.file_path,
         "prompt": entry.prompt,
         "message": msg,
+    }
+
+
+def create_collage(image_paths: Optional[List[str]] = None) -> Dict[str, Any]:
+    """
+    Собирает коллаж из 2–9 изображений на базе Pillow без запуска ComfyUI.
+    Если image_paths не указан, использует последние изображения из истории сессии.
+    """
+    agent = get_bound_image_agent()
+    tracker = _resolve_context_tracker(agent)
+
+    resolved: List[str] = []
+    if image_paths:
+        for p in image_paths:
+            cand = str(p or "").strip()
+            path_err = _validate_image_file_path(cand)
+            if path_err:
+                return {"success": False, "error": path_err}
+            if not os.path.isfile(cand):
+                return {"success": False, "error": f"Файл изображения не найден: {cand}"}
+            resolved.append(cand)
+    else:
+        seen = set()
+        for entry in reversed(getattr(tracker, "history", []) or []):
+            fpath = getattr(entry, "file_path", None)
+            if fpath and fpath not in seen and os.path.isfile(fpath):
+                seen.add(fpath)
+                resolved.append(fpath)
+            if len(resolved) >= 9:
+                break
+        resolved.reverse()
+
+    if len(resolved) < 2:
+        return {
+            "success": False,
+            "error": "Для создания коллажа требуется минимум 2 существующих изображения.",
+        }
+
+    sub_res = _run_image_subagent(
+        agent,
+        task="коллаж из изображений",
+        action="collage",
+        image_paths=resolved,
+    )
+    if not sub_res.success:
+        return {
+            "success": False,
+            "error": sub_res.error or sub_res.message or "Не удалось создать коллаж.",
+            "created_files": [],
+            "artifacts": [],
+        }
+
+    artifacts_dicts = [a.to_dict() if hasattr(a, "to_dict") else a for a in sub_res.artifacts]
+    created = list(sub_res.created_files)
+    res_data = dict(getattr(sub_res, "data", {}) or {})
+    if created:
+        tracker.track_edit(
+            file_path=created[0],
+            instruction="создание коллажа",
+            prompt="collage",
+            source_image_path=resolved[0],
+            edit_type="pillow",
+            width=res_data.get("width"),
+            height=res_data.get("height"),
+            denoise=0.0,
+        )
+        _sync_agent_legacy_cache(agent, tracker, artifacts=artifacts_dicts, data=res_data)
+
+    return {
+        "success": True,
+        "message": sub_res.message,
+        "created_files": created,
+        "artifacts": artifacts_dicts,
+        "active_image_path": created[0] if created else None,
+        "edit_mode": "pillow",
+        "count": len(resolved),
     }
 
 
@@ -632,6 +755,9 @@ def inspect_image(
 
     if image_path and str(image_path).strip():
         target_path = str(image_path).strip()
+        path_err = _validate_image_file_path(target_path)
+        if path_err:
+            return {"success": False, "error": path_err}
         if not os.path.isfile(target_path):
             return {
                 "success": False,

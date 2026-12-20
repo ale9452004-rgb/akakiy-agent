@@ -131,8 +131,8 @@ class OllamaManager:
             val = getattr(get_app_settings(), "vision_model", None)
             if isinstance(val, str) and val.strip():
                 return val.strip()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"OllamaManager: ошибка чтения vision_model из настроек: {e}")
         return DEFAULT_VISION_MODEL
 
     def check_vision_model_available(self, model: Optional[str] = None) -> Tuple[bool, str]:
@@ -276,8 +276,8 @@ class OllamaManager:
                     url = f"{self.base_url}/api/generate"
                     requests.post(url, json={"model": m, "keep_alive": 0}, timeout=2.0)
                     unloaded.append(m)
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug(f"OllamaManager: не удалось выгрузить модель {m}: {e}")
             return True, f"Модели {', '.join(unloaded)} выгружены из VRAM."
         except Exception as e:
             logger.warning(f"Ошибка при выгрузке моделей Ollama: {e}")
@@ -308,8 +308,8 @@ class OllamaManager:
                             try:
                                 proc.kill()
                                 proc.wait(timeout=1.0)
-                            except Exception:
-                                pass
+                            except Exception as e:
+                                logger.debug(f"OllamaManager: ошибка при принудительном завершении процесса: {e}")
                 except Exception as e:
                     logger.warning(f"Ошибка при завершении процесса Ollama: {e}")
                 finally:

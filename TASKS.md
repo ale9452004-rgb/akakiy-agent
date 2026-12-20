@@ -606,8 +606,79 @@
 * [ ] **Интеграционные E2E тесты с виртуальным микрофоном**:
 
   * Реализовать тестовый сценарий, прогоняющий синтезированные аудиофайлы (WAV) через живой конвейер `VoiceService` с проверкой реакции GUI.
-* [ ] **Очистка устаревших бэкап-файлов `*.bak` в корне**:
-  * Согласовать с пользователем удаление временных скриптов и резервных копий (`*.bak`) из корня репозитория.
+* [x] **Очистка устаревших бэкап-файлов `*.bak` в корне и переноc edit-бэкапов в `backups/edits/`**:
+  * Удалены 19 временных/устаревших файлов в корне (`_live_err_test_15.py.bak`, `_pipeline_fixture.py*`, `_temp_*.py.bak`, `main.py.bak`) и `tools/agent.py.bak`; `edit_file()` теперь сохраняет `.bak` в `backups/edits/`.
+* [x] **Комплексный аудит и устранение дефектов (`T1`–`T10`, Этап 38)**:
+  * **Безопасность и стабильность**: усилен `PermissionManager` (запрет compound-операторов в `SAFE`, fail-closed в non-TTY, защита секретов/файлов в `FileAgent`/`CodingAgent`/`HouseholdAgent`/`image_tools`), исправлена рекурсия `Agent.process()`, добавлен `RLock` в `Agent`/`OllamaClient`/`PersistentMemory`/`MemoryManager`/`Backup`, устранён побочный эффект `HomeView.render()` через `peek_due_reminders()`.
+  * **T1–T6**: изолированы Tk `after`-таймеры (`_cancel_after_jobs`) и тестовые зависимости (`ComfyUIManager`/`OllamaManager`/`GlobalHotKeyManager`), уточнены правила `agents/router.py`, устранён дублирующий `/free` в `ImageAgent`, удалён `CompatibleType` (заменён на канонический `str` + `legacy_type == "tool"`), критические `except Exception: pass` переведены на `logger.debug`/`logger.warning`.
+  * **T7–T10**: унифицированы реестры через `BaseAgentRegistry` (`agents/common.py`) и `SubAgentAdapter` (`agents/adapter.py`), `AkakiyCloud` (`ui/cloud.py`) сведён к фасаду над `AkakiyCore`, декомпозированы `tools/agents/image.py`, `tools/router.py` и `gui.py` с сохранением совместимых фасадов, удалён hardcoded-путь из `voice/stt.py`, добавлены поиск и пагинация в `ui/views/reminders.py`.
+  * Добавлен тестовый набор `tests/test_audit_fixes.py`.
+
+---
+
+## 4. План развития v2.5 (Адаптация практик Jarvis + Hybrid LLM Gateway)
+
+### Блок A. Быстрые локальные инструменты (без новых зависимостей)
+* [x] **Этап 39: Мгновенная обработка изображений на Pillow (`Pillow Fast-Path`)**:
+  * Реализован модуль `tools/image_pillow_ops.py`: поворот, отражение, обрезка (квадрат/круг), ч/б, сепия, размытие, резкость, яркость/контраст, подпись текста, коллаж (2–9 фото), очистка EXIF и конвертация форматов (`png/jpg/webp/bmp/pdf`).
+  * Интегрирован в `tools/edit_planner.py`, `tools/image_tools.py`, `tools/router_image.py`, `tools/agents/image.py`, `tools/agent.py` и `tools/registry.py` (`create_collage`) без выгрузки Ollama из VRAM.
+  * Тесты: `tests/test_image_pillow_ops.py` (вместе с `test_image_edit_routing.py` и `test_image_agent.py`: 55 тестов, 100% pass).
+* [x] **Этап 40: Математический, инженерный и учебный модуль (`Study & Math Tools`)**:
+  * Реализован `tools/study_tools.py` на базе `sympy`, `numpy`, `pillow`: безопасный калькулятор и решение уравнений (`calculate_math`), построение PNG-графиков функций (`plot_functions` через AST), конвертер величин (`convert_units`), генерация событий календаря `.ics` (`create_calendar_event`).
+  * Инструменты зарегистрированы в `tools/registry.py`, добавлены fast-path маршруты в `tools/router.py` и навык `StudySkill` (`skills/study.py`, `skills/registry.py`).
+  * Тесты: `tests/test_study_tools.py` (вместе с `test_skills_architecture.py` и `test_command_router.py`: 44 теста, 100% pass).
+* [x] **Этап 41: Расширение `FileAgent` — ZIP-архивы, дубликаты и обратимая сортировка папок**:
+  * В `tools/agents/file.py` реализованы `create_archive`, `extract_archive` (защита от Zip-Slip, ADS и лимит 1 ГБ / 2000 файлов), `find_duplicates` (SHA-256) и `sort_folder` + `undo_sorting` (атомарный журнал в `data/sort_history.json`).
+  * Обновлены оценка рисков и проверки в `tools/permissions.py` и маршрутизация `match_file()` в `tools/router.py`.
+  * Тесты: `tests/test_file_agent_archive_sort.py` (вместе с `test_file_agent.py` и `test_permissions_and_safety.py`: 49 тестов, 100% pass).
+
+### Блок B. Управление Windows и системный контроль
+* [x] **Этап 42: Запуск программ, управление окнами и буфер обмена (`PCControl`)**:
+  * Реализован `tools/pc_control.py` (`pywin32`/`ctypes`): индексация программ, словарь русских синонимов, `open_program`/`close_program`, `list_windows`, `control_window` (`focus`, `minimize`, `maximize`, `left`, `right`), `show_desktop`, `copy_text`/`read_clipboard`, `type_text` (белый список безопасных окон).
+  * Зарегистрированы инструменты в `tools/registry.py`, добавлен `SystemSkill` (`skills/system.py`), оценки рисков в `tools/permissions.py` и маршруты в `tools/router.py`.
+  * Тесты: `tests/test_pc_control.py` (вместе с `test_skills_architecture.py`, `test_command_router.py`, `test_permissions_and_safety.py`: 71 тест, 100% pass).
+* [x] **Этап 43: Системное управление Windows, мультимедиа и скриншоты + Vision-связка**:
+  * Реализован `tools/system_tools.py`: `set_volume` (Core Audio / Win32), `control_media`, `set_windows_theme`, `open_windows_settings`, `get_system_status` (CPU/RAM/диск), `power_control` (`lock`/`shutdown`/`restart`/`cancel`), `take_screenshot` (с защитой приватных окон и синхронизацией в `ImageContextTracker` для анализа через `qwen3-vl:4b`).
+  * В `tools/permissions.py` и `voice/pipeline.py` добавлен механизм `screen_only` (запрет голосового подтверждения критических действий без экранного обработчика).
+  * Тесты: `tests/test_system_tools.py` (вместе с `test_voice_pipeline.py`, `test_pc_control.py`, `test_permissions_and_safety.py`: 62 теста, 100% pass).
+
+### Блок C. Мозг, память, голос и гибридный LLM-шлюз
+* [x] **Этап 44: Пользовательские макрокоманды, привычки и учёт расходов**:
+  * Реализован `tools/macros.py` (`MacroAndHabitManager`): сохранение/поиск/удаление макрокоманд, разбор составных команд (`split_compound_commands`), дообучение на поправках («нет, я имел в виду...») и учёт привычек по времени суток (`data/macros.json`, `data/habits.json`).
+  * В `tools/household.py`, `tools/registry.py`, `tools/permissions.py` и `tools/router.py` добавлен учёт расходов (`add_expense`, `show_expenses`) и маршрутизация макрокоманд; в `tools/agent.py` исправлена распаковка вложенных ответов инструментов.
+  * Тесты: `tests/test_macros_and_habits.py` (вместе с `test_command_router.py`, `test_household_skill.py`, `test_persistent_memory.py`, `test_study_tools.py`, `test_pc_control.py`: 91 тест, 100% pass).
+* [x] **Этап 45: Оффлайн ML-классификатор интентов (`IntentModel`) и слот-доуточнение**:
+  * Реализован `tools/intent_classifier.py` (`IntentClassifier` на базе символьных n-грамм и `numpy`, кэш весов в `data/intent_model.npz`, онлайн-дообучение) и подключён вторым эшелоном маршрутизации в `tools/router.py`.
+  * Реализован механизм слот-доуточнения (`_pending_slot`) в `tools/router.py` и `tools/agent.py` (дозапрос времени напоминания / категории расхода с поддержкой отмены и таймаута).
+  * Тесты: `tests/test_intent_classifier.py`, `tests/test_pending_slots.py` (вместе с `test_command_router.py`, `test_router_robustness.py`, `test_agent_multi_agent_integration.py`: 50 тестов, 100% pass).
+* [x] **Этап 46: Полировка голосового UX (мгновенные отбивки и диктофон)**:
+  * Реализован `voice/cues.py` (`VoiceCuePlayer` с кэшированными неблокирующими WAV-сигналами `accepted`/`done`/`error` через `winsound`) и интегрирован в `voice/pipeline.py` (включая озвучку `macro` и вложенных ответов инструментов).
+  * Реализован фоновый диктофон `voice/recorder.py` (`VoiceRecorder`, WAV 44.1 кГц моно), зарегистрированы инструменты `start_voice_recording` (`screen_only` HIGH) и `stop_voice_recording` в `tools/registry.py`, `tools/permissions.py` и `tools/router.py`.
+  * Тесты: `tests/test_voice_cues.py` и `tests/test_voice_pipeline.py` (29 тестов, 100% pass).
+* [x] **Этап 47: Гибридный шлюз облачных LLM (`Local-First + OpenAI-Compatible API Gateway`)**:
+  * Реализован `tools/cloud_llm.py`: `OpenAICompatibleClient` (адаптация `tool_calls`, `tool_call_id`, Vision `image_url`, HTTPS-валидация URL и локализованные HTTP-ошибки `CloudLLMError`) и `HybridLLMClient` (`local_only`, `cloud_with_fallback`, `smart_hybrid`, `cloud_only`).
+  * Реализован `tools/secrets.py` (`SecretsManager` на базе Windows DPAPI `win32crypt.CryptProtectData` -> `data/secrets.bin` для безопасного хранения API-ключей вне `settings.json`).
+  * Добавлен фильтр приватности в `tools/agent.py` (`include_memory` по `cloud_share_memory`) и `tools/permissions.py` (`set_cloud_privacy` с повышением риска для `read_file`/`search_files`/`analyze_file`/`read_clipboard`/`take_screenshot`/`inspect_image`).
+  * Обновлены `tools/settings.py`, `ui/views/settings.py`, индикатор модели `_update_llm_chip` в `gui.py` и условный старт `OllamaManager` в `gui.py`/`main.py`.
+  * Тесты: `tests/test_cloud_llm_gateway.py` (вместе с `test_permissions_and_safety.py` и `test_memory_settings_views.py`: 36 тестов, 100% pass).
+
+### Блок D. Веб-артефакты, UX Desktop Hub, Офис 2.0 и опции
+* [x] **Этап 48: Генератор интерактивных HTML-приложений (`WebArtifactAgent`)**:
+  * Реализован `tools/agents/web_artifact.py` (`WebArtifactAgent`): генерация локальных HTML-квизов (`quiz`), флэш-карточек (`flashcards`) и одностраничных мини-приложений (`Pomodoro`, `Калькулятор`, `Канбан-доска`) в `data/generated/web/` с обязательной `Content-Security-Policy` (`default-src 'none'`, `connect-src 'none'`) и санитайзером `sanitize_html_fragment()`.
+  * Интегрирован в `tools/agents/__init__.py`, `tools/agents/registry.py`, `tools/permissions.py`, `tools/router.py` (`match_web_artifact`) и `tools/agent.py`.
+  * Тесты: `tests/test_web_artifact_agent.py` (вместе с `test_command_router.py`, `test_permissions_and_safety.py`, `test_agent_multi_agent_integration.py`: 61 тест, 100% pass).
+* [x] **Этап 49: Desktop Hub UX 2.5**:
+  * Создан `ui/ux_extras.py` и интегрирован в `gui.py` и `ui/views/chat.py`: палитра быстрого поиска `Ctrl+K` (`CommandPaletteDialog`), меню `/` слэш-команд над Command Bar, вставка изображений из буфера (`Ctrl+V` -> `data/generated/clipboard/` + `ImageContextTracker`), кликабельные чипсы-подсказки (`set_suggestions`, `suggest_followups`) и компактный виджет Pomodoro-таймера (`PomodoroWidget`) в Topbar с корректной остановкой таймеров при закрытии.
+  * Тесты: `tests/test_desktop_hub_ux_extras.py` (вместе с `test_audit_fixes.py` и `test_memory_settings_views.py`: 26 тестов, 100% pass).
+* [x] **Этап 50: Офис 2.0 — Excel-таблицы, PDF-утилиты и правка `.docx` / `.pptx`**:
+  * Создан `tools/agents/spreadsheet.py` (`SpreadsheetAgent` на чистой stdlib Python OpenXML: таблицы, автоширина, безопасные формулы с защитой от Formula Injection, встроенные XML-диаграммы и чтение `.xlsx`).
+  * В `tools/agents/file.py` добавлены `merge_pdfs` и `extract_pdf_pages` (с поддержкой `pypdf` при наличии и pure-Python PDF parser/assembler fallback); в `tools/agents/document.py` и `tools/agents/presentation.py` добавлены чтение (`read_document` / `read_presentation`) и инкрементальная правка (`append_sections` / `append_slide` / `replace_text`) с обязательным сохранением `.bak`-копий в `backups/edits/`.
+  * Тесты: `tests/test_spreadsheet_agent.py` и `tests/test_pdf_and_office_edit.py` (вместе с `test_document_agent.py`, `test_presentation_agent.py`, `test_file_agent_archive_sort.py`: 40 тестов, 100% pass).
+* [x] **Этап 51: Опциональные модули (Сетевой Research и VideoAgent)**:
+  * **51A (Сетевой `ResearchAgent`)**: добавлен флаг `allow_network_tools: bool = False` в `tools/settings.py` и тумблер в `ui/views/settings.py`, реализован `tools/network_research.py` с анти-SSRF валидацией (`validate_public_url`), поиском в Википедии, Open-Meteo, курсами ЦБ РФ, RSS/Atom-лентами, чтением веб-текста и Wikimedia Commons; интегрирован в `tools/agents/research.py`.
+  * **51B (`VideoAgent`)**: создан `tools/agents/video.py` (`VideoAgent`: слайд-шоу с озвучкой на PyAV + WebP-фоллбек на Pillow, обрезка/склейка видео и запись экрана с `screen_only` HIGH-контролем в `tools/permissions.py`).
+  * Тесты: `tests/test_network_research_and_video.py` (вместе с `test_research_agent.py`, `test_memory_settings_views.py`, `test_permissions_and_safety.py`: 49 тестов, 100% pass).
+
 
 
 

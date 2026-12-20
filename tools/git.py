@@ -147,26 +147,39 @@ def git_commit(message):
     )
 
     # Проверка на конфиденциальные файлы перед индексацией
-    sensitive_keywords = [
-        ".env", ".key", ".pem", ".pfx", "id_rsa", "id_ed25519", "credentials", "secret", "token"
-    ]
+    import re
+    sensitive_extensions = {".key", ".pem", ".pfx", ".p12"}
+    sensitive_name_re = re.compile(
+        r"^(?:\.env(?:\..+)?|id_rsa.*|id_ed25519.*|(?:.*(?:^|[._-]))?(?:credentials|secrets?)(?:[._-].*)?)$",
+        re.IGNORECASE,
+    )
 
     files_to_stage = []
     for line in status["stdout"].splitlines():
-        if not line.strip():
+        if not line.strip() or len(line) < 4:
             continue
-        file_path_str = line[3:].strip()
-        file_name_lower = Path(file_path_str).name.lower()
-        if any(kw in file_name_lower for kw in sensitive_keywords):
-            return {
-                "success": False,
-                "error": (
-                    f"Коммит отклонён из соображений безопасности: обнаружен "
-                    f"потенциально конфиденциальный файл '{file_path_str}'. "
-                    f"Добавьте его в .gitignore перед коммитом."
-                )
-            }
-        files_to_stage.append(file_path_str)
+        raw_entry = line[3:].strip()
+        if " -> " in raw_entry:
+            parts = [p.strip().strip('"') for p in raw_entry.split(" -> ", 1)]
+        else:
+            parts = [raw_entry.strip('"')]
+
+        for file_path_str in parts:
+            if not file_path_str:
+                continue
+            p_obj = Path(file_path_str)
+            file_name_lower = p_obj.name.lower()
+            if p_obj.suffix.lower() in sensitive_extensions or sensitive_name_re.match(file_name_lower):
+                return {
+                    "success": False,
+                    "error": (
+                        f"Коммит отклонён из соображений безопасности: обнаружен "
+                        f"потенциально конфиденциальный файл '{file_path_str}'. "
+                        f"Добавьте его в .gitignore перед коммитом."
+                    )
+                }
+            if file_path_str not in files_to_stage:
+                files_to_stage.append(file_path_str)
 
     if not files_to_stage:
         return {

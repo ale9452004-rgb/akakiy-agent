@@ -420,6 +420,43 @@ class ResearchAgent(SubAgent):
                 files=context.files
             )
 
+            # 3.1 Опциональное сетевое обогащение (строго при allow_network_tools=True)
+            try:
+                from tools.network_research import (
+                    get_cbr_rates,
+                    get_weather_open_meteo,
+                    is_network_tools_enabled,
+                    search_wikipedia,
+                )
+                if is_network_tools_enabled():
+                    low_t = topic.lower()
+                    net_snippets: List[str] = []
+                    if any(w in low_t for w in ("погод", "weather")):
+                        city_m = re.search(r"(?:погод\w*|weather)(?:\s+в)?\s+([А-ЯЁA-Zа-яёa-z\-]+)", topic, re.IGNORECASE)
+                        city = city_m.group(1) if city_m else "Москва"
+                        w = get_weather_open_meteo(city=city)
+                        net_snippets.append(f"Погода ({w['city']}): {w['temperature_c']}°C, ветер {w['windspeed_kmh']} км/ч")
+                        sources.append({"title": f"Open-Meteo ({w['city']})", "path": "https://api.open-meteo.com"})
+                    elif any(w in low_t for w in ("курс", "валют", "доллар", "евро", "цб")):
+                        cbr = get_cbr_rates()
+                        rates_txt = ", ".join(f"{k}: {v['per_unit_rub']} ₽" for k, v in (cbr.get("rates") or {}).items())
+                        if rates_txt:
+                            net_snippets.append(f"Курсы ЦБ РФ ({cbr.get('date', '')}): {rates_txt}")
+                            sources.append({"title": "ЦБ РФ", "path": "https://www.cbr.ru/scripts/XML_daily.asp"})
+                    elif context.get("use_network"):
+                        wiki = search_wikipedia(topic)
+                        if wiki.get("found") and wiki.get("summary"):
+                            net_snippets.append(f"Википедия ({wiki['title']}): {wiki['summary'][:600]}")
+                            sources.append({"title": f"Wikipedia: {wiki['title']}", "path": wiki.get("url", "")})
+                    if net_snippets:
+                        findings.append({
+                            "index": len(findings) + 1,
+                            "question": "Онлайн-данные",
+                            "key_findings": net_snippets,
+                        })
+            except Exception:
+                pass
+
             # 4. Формирование аналитического отчёта
             report_markdown = self.generate_report_markdown(
                 topic=topic,

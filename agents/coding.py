@@ -102,8 +102,8 @@ class CodingAgent(BaseAgent):
             custom_worker = get_agent_registry().get("coding")
             if custom_worker is not None and isinstance(custom_worker, SubAgentCodingWorker):
                 return custom_worker
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"CodingAgent: не удалось получить worker из реестра: {e}")
 
         # 3. Дефолтный экземпляр воркера
         return SubAgentCodingWorker(project_path=self.project_path)
@@ -235,8 +235,8 @@ class CodingAgent(BaseAgent):
             route = get_router().route(task_str)
             if route.get("type") == "coding" and route.get("prompt"):
                 actual_task = route["prompt"]
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"CodingAgent: ошибка извлечения prompt через CommandRouter: {e}")
 
         # 4. Формирование рабочего контекста для worker
         agent_ctx = AgentContext(
@@ -249,6 +249,20 @@ class CodingAgent(BaseAgent):
             agent_ctx.parent_agent = context["parent_agent"]
         elif hasattr(context, "parent_agent"):
             agent_ctx.parent_agent = getattr(context, "parent_agent")
+
+        # 4.5. Централизованная проверка разрешений и подтверждения перед запуском воркера
+        if not agent_ctx.metadata.get("_permission_approved"):
+            from tools.dispatcher import _bound_permission_manager
+            from tools.permissions import get_permission_manager
+            perm_mgr = _bound_permission_manager.get() or get_permission_manager()
+            approved, perm_msg, _ = perm_mgr.check_and_confirm("subagent", "coding", context=agent_ctx)
+            if not approved:
+                return AgentResult.fail(
+                    error=perm_msg,
+                    message=perm_msg,
+                    data={"agent": self.name, "task": task_str}
+                )
+            agent_ctx.metadata["_permission_approved"] = True
 
         worker = self._get_worker(context=agent_ctx)
 

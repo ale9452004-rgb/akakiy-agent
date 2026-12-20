@@ -14,8 +14,10 @@
 import io
 import os
 import re
+import shutil
 import time
 import uuid
+import xml.etree.ElementTree as ET
 import xml.sax.saxutils as saxutils
 import zipfile
 from pathlib import Path
@@ -425,6 +427,141 @@ class DocumentAgent(SubAgent):
         return target_path
 
     # =========================================================================
+    # Чтение и инкрементальная правка .docx с резервным копированием (Этап 50)
+    # =========================================================================
+
+    @staticmethod
+    def _backup_file(src: Path, backup_dir: Optional[Union[str, Path]] = None) -> Path:
+        b_dir = Path(backup_dir) if backup_dir else Path("backups/edits")
+        b_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        b_path = b_dir / f"{src.stem}_{stamp}_{uuid.uuid4().hex[:6]}{src.suffix}.bak"
+        shutil.copy2(src, b_path)
+        return b_path
+
+    def read_document(self, file_path: Union[str, Path]) -> AgentResult:
+        """Читает текст и абзацы существующего .docx файла."""
+        p = Path(file_path)
+        if not p.is_file():
+            return AgentResult.fail(error=f"Документ не найден: {p}")
+        w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                if "word/document.xml" not in zf.namelist():
+                    return AgentResult.fail(error="Файл не содержит word/document.xml.")
+                root = ET.fromstring(zf.read("word/document.xml"))
+            paragraphs: List[str] = []
+            for p_el in root.findall(f".//{w_ns}p"):
+                txt = "".join(t.text or "" for t in p_el.iter(f"{w_ns}t"))
+                if txt.strip():
+                    paragraphs.append(txt)
+            full_text = "\n".join(paragraphs)
+            return AgentResult.ok(
+                message=f"Документ '{p.name}' прочитан (абзацев: {len(paragraphs)}).",
+                data={"path": str(p), "paragraphs": paragraphs, "text": full_text},
+            )
+        except Exception as exc:
+            return AgentResult.fail(error=f"Ошибка чтения .docx: {exc}")
+
+    def append_sections(
+        self,
+        file_path: Union[str, Path],
+        sections: List[Dict[str, Any]],
+        backup_dir: Optional[Union[str, Path]] = None,
+    ) -> AgentResult:
+        """Инкрементально добавляет разделы/абзацы в .docx с сохранением резервной копии."""
+        p = Path(file_path)
+        if not p.is_file():
+            return AgentResult.fail(error=f"Документ не найден: {p}")
+        if not sections:
+            return AgentResult.fail(error="Не переданы разделы для добавления.")
+
+        try:
+            b_path = self._backup_file(p, backup_dir=backup_dir)
+            new_xml_blocks: List[str] = []
+            for sec in sections:
+                heading = sec.get("heading")
+                if heading:
+                    new_xml_blocks.append(
+                        f'<w:p><w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:t>{_xml_escape(heading)}</w:t></w:r></w:p>'
+                    )
+                for para in sec.get("paragraphs") or []:
+                    new_xml_blocks.append(
+                        f'<w:p><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>{_xml_escape(para)}</w:t></w:r></w:p>'
+                    )
+                for b in sec.get("bullets") or []:
+                    new_xml_blocks.append(
+                        f'<w:p><w:r><w:t>• {_xml_escape(b)}</w:t></w:r></w:p>'
+                    )
+
+            insert_blob = "\n    ".join(new_xml_blocks) + "\n"
+            buf = io.BytesIO()
+            with zipfile.ZipFile(p, "r") as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "word/document.xml":
+                        doc_str = data.decode("utf-8")
+                        if "<w:sectPr" in doc_str:
+                            doc_str = doc_str.replace("<w:sectPr", insert_blob + "    <w:sectPr", 1)
+                        elif "</w:body>" in doc_str:
+                            doc_str = doc_str.replace("</w:body>", insert_blob + "  </w:body>", 1)
+                        data = doc_str.encode("utf-8")
+                    zout.writestr(item, data)
+
+            tmp = p.with_suffix(".tmp")
+            tmp.write_bytes(buf.getvalue())
+            os.replace(tmp, p)
+            return AgentResult.ok(
+                message=f"Документ '{p.name}' обновлён (добавлено разделов: {len(sections)}). Бэкап: {b_path.name}",
+                created_files=[str(p)],
+                artifacts=[Artifact.from_document(path=str(p), name=p.name)],
+                data={"path": str(p), "backup_path": str(b_path), "appended_sections": len(sections)},
+            )
+        except Exception as exc:
+            return AgentResult.fail(error=f"Ошибка правки .docx: {exc}")
+
+    def replace_text(
+        self,
+        file_path: Union[str, Path],
+        old_text: str,
+        new_text: str,
+        backup_dir: Optional[Union[str, Path]] = None,
+    ) -> AgentResult:
+        """Выполняет замену текста в .docx с обязательным сохранением бэкапа."""
+        p = Path(file_path)
+        if not p.is_file():
+            return AgentResult.fail(error=f"Документ не найден: {p}")
+        if not old_text:
+            return AgentResult.fail(error="Искомый текст (old_text) не может быть пустым.")
+
+        try:
+            b_path = self._backup_file(p, backup_dir=backup_dir)
+            replacements = 0
+            buf = io.BytesIO()
+            with zipfile.ZipFile(p, "r") as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "word/document.xml":
+                        doc_str = data.decode("utf-8")
+                        old_esc = _xml_escape(old_text)
+                        new_esc = _xml_escape(new_text)
+                        replacements = doc_str.count(old_esc)
+                        if replacements > 0:
+                            doc_str = doc_str.replace(old_esc, new_esc)
+                        data = doc_str.encode("utf-8")
+                    zout.writestr(item, data)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_bytes(buf.getvalue())
+            os.replace(tmp, p)
+            return AgentResult.ok(
+                message=f"В документе '{p.name}' выполнено замен: {replacements}. Бэкап: {b_path.name}",
+                created_files=[str(p)],
+                data={"path": str(p), "backup_path": str(b_path), "replacements": replacements},
+            )
+        except Exception as exc:
+            return AgentResult.fail(error=f"Ошибка замены текста в .docx: {exc}")
+
+    # =========================================================================
     # Основной контракт выполнения SubAgent.run()
     # =========================================================================
 
@@ -442,6 +579,16 @@ class DocumentAgent(SubAgent):
             return AgentResult.fail(
                 error=f"Sub-agent '{self.name}' отключен."
             )
+
+        action = str(context.get("action") or "create").strip().lower()
+        target_doc = context.get("file") or context.get("path") or (context.files[0] if context.files else None)
+        if action == "read" and target_doc:
+            return self.read_document(target_doc)
+        if action == "append" and target_doc:
+            secs = context.get("sections") or [{"heading": context.get("heading") or "Дополнение", "paragraphs": [str(context.task or "")]}]
+            return self.append_sections(target_doc, secs, backup_dir=context.get("backup_dir"))
+        if action == "replace" and target_doc:
+            return self.replace_text(target_doc, str(context.get("old_text") or ""), str(context.get("new_text") or ""), backup_dir=context.get("backup_dir"))
 
         task_str = str(context.task or "").strip()
         if not task_str and not context.get("title") and not context.get("sections"):

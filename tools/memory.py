@@ -15,6 +15,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from config import PROJECT_PATH
@@ -48,6 +49,7 @@ class MemoryManager:
         actual_path = storage_path or storage_file
         self.storage_path = Path(actual_path) if actual_path else DEFAULT_MEMORY_FILE
         self.max_turns = max_turns
+        self._lock = threading.RLock()
         self.short_term: deque = deque(maxlen=max_turns * 2)
         self._ensure_storage_dir()
         self.persistent = PersistentMemory(storage_path=self.storage_path)
@@ -210,12 +212,6 @@ class MemoryManager:
             return
 
         ts = datetime.now().strftime("%H:%M:%S")
-        self.short_term.append({
-            "role": "user",
-            "content": str(user_query).strip(),
-            "timestamp": ts
-        })
-
         resp_text = str(assistant_response or "").strip()
         if not resp_text:
             resp_text = f"Инструмент {tool_name} выполнен." if tool_name else "Запрос обработан."
@@ -224,16 +220,23 @@ class MemoryManager:
         if len(resp_text) > 600:
             resp_text = resp_text[:600] + "..."
 
-        self.short_term.append({
-            "role": "assistant",
-            "content": resp_text,
-            "tool": tool_name,
-            "timestamp": ts
-        })
+        with self._lock:
+            self.short_term.append({
+                "role": "user",
+                "content": str(user_query).strip(),
+                "timestamp": ts
+            })
+            self.short_term.append({
+                "role": "assistant",
+                "content": resp_text,
+                "tool": tool_name,
+                "timestamp": ts
+            })
 
     def get_recent_history(self, limit: int = 10) -> List[Dict[str, Any]]:
         """Возвращает последние сообщения краткосрочной памяти."""
-        items = list(self.short_term)
+        with self._lock:
+            items = list(self.short_term)
         return items[-limit:] if limit > 0 else items
 
     def get_recent_turns(self, limit: int = 5) -> List[Dict[str, Any]]:
@@ -241,7 +244,8 @@ class MemoryManager:
         Возвращает завершённые ходы диалога в формате:
         [{"user": "...", "assistant": "...", "tool": ...}]
         """
-        items = list(self.short_term)
+        with self._lock:
+            items = list(self.short_term)
         turns = []
         i = 0
         while i < len(items):
@@ -276,7 +280,8 @@ class MemoryManager:
 
     def clear_short_term(self):
         """Очищает историю текущей сессии."""
-        self.short_term.clear()
+        with self._lock:
+            self.short_term.clear()
 
 
 # =============================================================================
@@ -284,14 +289,16 @@ class MemoryManager:
 # =============================================================================
 
 _global_memory_manager: Optional[MemoryManager] = None
+_global_memory_lock = threading.Lock()
 
 
 def get_memory_manager(storage_path: Optional[Union[str, Path]] = None) -> MemoryManager:
     """Возвращает глобальный синглтон MemoryManager."""
     global _global_memory_manager
-    if _global_memory_manager is None or storage_path is not None:
-        _global_memory_manager = MemoryManager(storage_path=storage_path)
-    return _global_memory_manager
+    with _global_memory_lock:
+        if _global_memory_manager is None or storage_path is not None:
+            _global_memory_manager = MemoryManager(storage_path=storage_path)
+        return _global_memory_manager
 
 
 def remember(text: str) -> Dict[str, Any]:

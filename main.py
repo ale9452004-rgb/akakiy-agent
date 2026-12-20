@@ -48,12 +48,18 @@ def main():
         gui_main()
         return
 
-    ollama_mgr = get_ollama_manager()
-    success, msg = ollama_mgr.start_or_connect()
-    if not success:
-        print(f"\n[Ollama] Предупреждение: {msg}\n")
+    from tools.settings import get_app_settings
+    _settings = get_app_settings()
+    ollama_mgr = None
+    if getattr(_settings, "llm_mode", "local_only") == "cloud_only":
+        print("\n[LLM] Активен режим cloud_only — локальный запуск Ollama пропущен.\n")
     else:
-        print(f"\n[Ollama] {msg}\n")
+        ollama_mgr = get_ollama_manager()
+        success, msg = ollama_mgr.start_or_connect()
+        if not success:
+            print(f"\n[Ollama] Предупреждение: {msg}\n")
+        else:
+            print(f"\n[Ollama] {msg}\n")
 
     comfyui_mgr = get_comfyui_manager()
     comfyui_mgr.start_async()
@@ -66,7 +72,8 @@ def main():
         except Exception:
             pass
         try:
-            ollama_mgr.cleanup()
+            if ollama_mgr is not None:
+                ollama_mgr.cleanup()
         except Exception:
             pass
 
@@ -122,6 +129,14 @@ def _run_cli():
                     f"\nАкакий:\n"
                     f"{result['answer']}"
                 )
+                created_files = result.get("created_files") or []
+                if created_files:
+                    if len(created_files) == 1:
+                        print(f"\nФайл сохранён: {created_files[0]}")
+                    else:
+                        print(f"\nСохранено файлов: {len(created_files)}")
+                        for idx, fpath in enumerate(created_files, 1):
+                            print(f"  {idx}. {fpath}")
 
             # =============================================
             # Выполнение плана
@@ -212,12 +227,15 @@ def _run_cli():
             # Обычный инструмент
             # =============================================
 
-            elif result["type"] == "tool":
+            elif result["type"] == "tool" or result.get("legacy_type") == "tool":
 
-                print_tool_result(
-                    result["tool"],
-                    result["result"]
-                )
+                if "tool" in result:
+                    print_tool_result(
+                        result["tool"],
+                        result["result"]
+                    )
+                else:
+                    print(f"\nАкакий:\n{result.get('answer') or result.get('message', '')}")
 
                 continue
 

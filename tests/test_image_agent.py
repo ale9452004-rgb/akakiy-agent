@@ -229,7 +229,8 @@ class TestImageAgentUnit(unittest.TestCase):
             self.assertEqual(res.data["prompt"], "Золотой лев на скале")
             self.assertEqual(res.data["seed"], 777)
             self.assertEqual(res.data["file_size_bytes"], len(fake_png_data))
-            mock_free.assert_called_once()
+            self.mock_vram.restore_after_image_generation.assert_called_once()
+            mock_free.assert_not_called()
 
     def test_safe_unique_filename_format(self):
         """Проверка безопасного формата генерируемого имени файла."""
@@ -309,6 +310,25 @@ class TestImageAgentUnit(unittest.TestCase):
             self.assertEqual(mock_queue.call_count, 2)
             self.assertEqual(self.mock_vram.prepare_for_image_generation.call_count, 1)
             self.assertEqual(self.mock_vram.restore_after_image_generation.call_count, 1)
+            mock_free.assert_not_called()
+
+    def test_fallback_free_memory_when_vram_restore_fails(self):
+        """Если VRAMManager не смог освободить память, выполняется fallback client.free_memory()."""
+        fake_png_data = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRmock_data"
+        hist_ok = {
+            "status": {"status_str": "success", "completed": True},
+            "outputs": {"7": {"images": [{"filename": "ComfyUI_0001.png", "subfolder": "", "type": "output"}]}}
+        }
+        self.mock_vram.restore_after_image_generation.return_value = {"success": False, "error": "busy"}
+
+        with patch.object(self.agent.client, "is_available", return_value=True), \
+             patch.object(self.agent.client, "queue_prompt", return_value={"prompt_id": "uuid-fb"}), \
+             patch.object(self.agent.client, "get_history", return_value=hist_ok), \
+             patch.object(self.agent.client, "view_image", return_value=fake_png_data), \
+             patch.object(self.agent.client, "free_memory", return_value=True) as mock_free:
+
+            res = self.agent.run(AgentContext(task="Тест fallback"))
+            self.assertTrue(res.success)
             mock_free.assert_called_once()
 
     def test_image_agent_in_default_registry(self):

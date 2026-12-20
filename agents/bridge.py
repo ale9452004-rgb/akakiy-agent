@@ -67,26 +67,7 @@ DEFAULT_BYPASS_TOOLS: Set[str] = {
 }
 
 
-class CompatibleType(str):
-    """Строковый тип ответа, совместимый с проверками на legacy 'tool'."""
-
-    def __eq__(self, other: Any) -> bool:
-        if super().__eq__(other):
-            return True
-        if other == "tool" and super().__eq__("tasks"):
-            return True
-        if other == "tool" and super().__eq__("notes"):
-            return True
-        if other == "tool" and super().__eq__("reminders"):
-            return True
-        if other == "tool" and super().__eq__("lists"):
-            return True
-        if other == "tool" and super().__eq__("household"):
-            return True
-        return False
-
-    def __hash__(self) -> int:
-        return super().__hash__()
+_HOUSEHOLD_CAPABILITIES = frozenset({"tasks", "notes", "reminders", "lists", "household"})
 
 
 class MultiAgentBridge:
@@ -266,8 +247,8 @@ class MultiAgentBridge:
         if not isinstance(result, AgentResult) and isinstance(result, dict):
             try:
                 result = AgentResult.from_dict(result)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"MultiAgentBridge: не удалось десериализовать AgentResult из dict: {e}")
 
         if isinstance(result, AgentResult):
             # 1. Определение типа ответа
@@ -298,11 +279,9 @@ class MultiAgentBridge:
                 else:
                     serialized_artifacts.append(str(art))
 
-            # Поддержка CompatibleType для обратной совместимости с legacy-проверками (type == 'tool')
-            resp_type_val = CompatibleType(resp_type)
-
+            resp_type_str = str(resp_type)
             payload: Dict[str, Any] = {
-                "type": resp_type_val,
+                "type": resp_type_str,
                 "answer": answer_text,
                 "message": answer_text,
                 "success": bool(result.success),
@@ -311,6 +290,8 @@ class MultiAgentBridge:
                 "data": dict(result.data),
                 "result": result,  # сохраняем исходный объект для UI
             }
+            if resp_type_str in _HOUSEHOLD_CAPABILITIES:
+                payload["legacy_type"] = "tool"
 
             # Сохранение tool из legacy_route или data для обратной совместимости
             if legacy_route and isinstance(legacy_route, dict) and legacy_route.get("tool"):

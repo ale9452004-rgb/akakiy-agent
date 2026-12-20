@@ -212,7 +212,19 @@ class HouseholdAgent(BaseAgent):
             except Exception:
                 pass
 
-        # 5. Исполнение операции через существующий HouseholdManager
+        # 5. Проверка разрешений и подтверждения (для delete_* и политики READ_ONLY/STRICT)
+        from tools.dispatcher import _bound_permission_manager
+        from tools.permissions import get_permission_manager
+        perm_mgr = _bound_permission_manager.get() or get_permission_manager()
+        approved, perm_msg, _ = perm_mgr.check_and_confirm("tool", tool_name, args)
+        if not approved:
+            return AgentResult.fail(
+                error=perm_msg,
+                message=perm_msg,
+                data={"tool": tool_name, "args": args, "agent": self.name}
+            )
+
+        # 6. Исполнение операции через существующий HouseholdManager
         manager = self._get_manager()
         method = getattr(manager, tool_name, None)
 

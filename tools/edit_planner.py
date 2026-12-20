@@ -42,6 +42,8 @@ class EditPlan:
     compiled_negative: str = BASE_NEGATIVE_PROMPT
     requires_specialized_model: Optional[str] = None  # "openpose" | "inpaint" | None
     explanation: Optional[str] = None
+    pillow_op: Optional[str] = None
+    pillow_params: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -58,6 +60,8 @@ class EditPlan:
             "compiled_negative": self.compiled_negative,
             "requires_specialized_model": self.requires_specialized_model,
             "explanation": self.explanation,
+            "pillow_op": self.pillow_op,
+            "pillow_params": dict(self.pillow_params),
         }
 
 
@@ -82,6 +86,27 @@ class EditPlanner:
         """
         instr = str(instruction or "").strip()
         base_p = str(base_prompt or "").strip()
+
+        # 0. Мгновенный детерминированный Pillow Fast-Path (0 ms, без GPU)
+        if use_llm is not True:
+            from tools.image_pillow_ops import detect_pillow_operation
+            pillow_hit = detect_pillow_operation(instr)
+            if pillow_hit is not None:
+                return EditPlan(
+                    instruction=instr,
+                    target="image",
+                    action_type="pillow",
+                    what_to_change=pillow_hit["description"],
+                    what_to_keep="original scene without generative changes",
+                    recommended_mode="pillow",
+                    denoise=0.0,
+                    compiled_prompt=base_p or instr,
+                    compiled_negative=BASE_NEGATIVE_PROMPT,
+                    requires_specialized_model=None,
+                    explanation=f"Мгновенная обработка Pillow: {pillow_hit['description']}",
+                    pillow_op=pillow_hit["op"],
+                    pillow_params=dict(pillow_hit.get("params") or {}),
+                )
 
         # 1. Быстрый детерминированный анализ (0 ms)
         fast_plan = self._deterministic_parse(instr, base_p)

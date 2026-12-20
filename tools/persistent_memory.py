@@ -17,6 +17,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from config import PROJECT_PATH
@@ -293,6 +294,7 @@ class PersistentMemory:
     def __init__(self, storage_path: Optional[Union[str, Path]] = None):
         actual_path = storage_path or DEFAULT_PERSISTENT_MEMORY_FILE
         self.storage_path = Path(actual_path)
+        self._lock = threading.RLock()
         self._entries: List[MemoryEntry] = []
         self._ensure_storage_dir()
         self.reload()
@@ -306,18 +308,21 @@ class PersistentMemory:
     @property
     def entries(self) -> List[MemoryEntry]:
         """Прямой доступ к списку записей памяти."""
-        return self._entries
+        with self._lock:
+            return self._entries
 
     @entries.setter
     def entries(self, value: List[Any]) -> None:
-        self._entries = [
-            e if isinstance(e, MemoryEntry) else MemoryEntry.from_dict(e)
-            for e in value
-        ]
+        with self._lock:
+            self._entries = [
+                e if isinstance(e, MemoryEntry) else MemoryEntry.from_dict(e)
+                for e in value
+            ]
 
     def reload(self) -> None:
         """Перечитывает долговременную память с диска."""
-        self._entries = self._load_from_disk()
+        with self._lock:
+            self._entries = self._load_from_disk()
 
     def _load_from_disk(self) -> List[MemoryEntry]:
         """Загружает записи с диска с автомиграцией формата v1 -> v2."""
@@ -343,24 +348,32 @@ class PersistentMemory:
 
     def save(self) -> bool:
         """Атомарно сохраняет память на диск."""
-        self._ensure_storage_dir()
-        payload = {
-            "version": 2,
-            "updated_at": datetime.now().isoformat(),
-            "memories": [e.to_dict() for e in self._entries]
-        }
-        try:
-            tmp_path = self.storage_path.with_suffix(".tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            if self.storage_path.exists():
-                os.replace(tmp_path, self.storage_path)
-            else:
-                tmp_path.rename(self.storage_path)
-            return True
-        except Exception as e:
-            logger.error(f"Ошибка сохранения файла памяти {self.storage_path}: {e}")
-            return False
+        with self._lock:
+            self._ensure_storage_dir()
+            payload = {
+                "version": 2,
+                "updated_at": datetime.now().isoformat(),
+                "memories": [e.to_dict() for e in self._entries]
+            }
+            tmp_path = self.storage_path.with_name(
+                f".{self.storage_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                if self.storage_path.exists():
+                    os.replace(tmp_path, self.storage_path)
+                else:
+                    tmp_path.rename(self.storage_path)
+                return True
+            except Exception as e:
+                logger.error(f"Ошибка сохранения файла памяти {self.storage_path}: {e}")
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except Exception:
+                    pass
+                return False
 
     # -------------------------------------------------------------------------
     # Безопасные операции CRUD
@@ -386,49 +399,52 @@ class PersistentMemory:
         clean_text = content.strip()
         norm_text = normalize_for_comparison(clean_text)
 
-        # Проверка на дубликаты
-        for m in self._entries:
-            if norm_text == normalize_for_comparison(m.content):
-                return False, f"Эта информация уже есть в памяти (запись #{m.id}): \"{m.content}\"", m
+        with self._lock:
+            # Проверка на дубликаты
+            for m in self._entries:
+                if norm_text == normalize_for_comparison(m.content):
+                    return False, f"Эта информация уже есть в памяти (запись #{m.id}): \"{m.content}\"", m
 
-        # Генерация следующего числового ID
-        max_id = 0
-        for m in self._entries:
-            try:
-                mid = int(m.id)
-                if mid > max_id:
-                    max_id = mid
-            except (ValueError, TypeError):
-                pass
-        next_id = max_id + 1
+            # Генерация следующего числового ID
+            max_id = 0
+            for m in self._entries:
+                try:
+                    mid = int(m.id)
+                    if mid > max_id:
+                        max_id = mid
+                except (ValueError, TypeError):
+                    pass
+            next_id = max_id + 1
 
-        entry = MemoryEntry(
-            id=next_id,
-            content=clean_text,
-            type=type or category or MemoryType.FACT,
-            source=source,
-            tags=tags,
-            metadata=metadata
-        )
+            entry = MemoryEntry(
+                id=next_id,
+                content=clean_text,
+                type=type or category or MemoryType.FACT,
+                source=source,
+                tags=tags,
+                metadata=metadata
+            )
 
-        self._entries.append(entry)
-        saved = self.save()
-        if not saved:
-            return False, "Не удалось записать память на диск.", None
+            self._entries.append(entry)
+            saved = self.save()
+            if not saved:
+                return False, "Не удалось записать память на диск.", None
 
-        return True, f"Запомнил: \"{clean_text}\" (запись #{next_id})", entry
+            return True, f"Запомнил: \"{clean_text}\" (запись #{next_id})", entry
 
     def get(self, entry_id: Union[int, str]) -> Optional[MemoryEntry]:
         """Возвращает запись памяти по её ID."""
         clean_id_str = str(entry_id).strip().lstrip("#№")
-        for m in self._entries:
-            if str(m.id) == clean_id_str:
-                return m
-        return None
+        with self._lock:
+            for m in self._entries:
+                if str(m.id) == clean_id_str:
+                    return m
+            return None
 
     def get_all(self) -> List[MemoryEntry]:
         """Возвращает список всех записей памяти."""
-        return list(self._entries)
+        with self._lock:
+            return list(self._entries)
 
     def update(
         self,
@@ -442,44 +458,45 @@ class PersistentMemory:
         """
         Безопасно обновляет существующую запись памяти.
         """
-        entry = self.get(entry_id)
-        if not entry:
-            return False, f"Запись с номером #{entry_id} не найдена в памяти.", None
+        with self._lock:
+            entry = self.get(entry_id)
+            if not entry:
+                return False, f"Запись с номером #{entry_id} не найдена в памяти.", None
 
-        if content is not None:
-            valid, msg = is_valid_memory_text(content)
-            if not valid:
-                return False, f"Не удалось обновить: {msg}", None
+            if content is not None:
+                valid, msg = is_valid_memory_text(content)
+                if not valid:
+                    return False, f"Не удалось обновить: {msg}", None
 
-            clean_text = content.strip()
-            norm_text = normalize_for_comparison(clean_text)
+                clean_text = content.strip()
+                norm_text = normalize_for_comparison(clean_text)
 
-            # Проверка дубликата среди ДРУГИХ записей
-            for m in self._entries:
-                if m.id != entry.id and norm_text == normalize_for_comparison(m.content):
-                    return False, f"Такой текст уже есть в записи #{m.id}: \"{m.content}\"", None
+                # Проверка дубликата среди ДРУГИХ записей
+                for m in self._entries:
+                    if m.id != entry.id and norm_text == normalize_for_comparison(m.content):
+                        return False, f"Такой текст уже есть в записи #{m.id}: \"{m.content}\"", None
 
-            entry.content = clean_text
+                entry.content = clean_text
 
-        if type is not None:
-            entry.type = type
+            if type is not None:
+                entry.type = type
 
-        if tags is not None:
-            entry.tags = tags
+            if tags is not None:
+                entry.tags = tags
 
-        if metadata is not None:
-            entry.metadata.update(metadata)
+            if metadata is not None:
+                entry.metadata.update(metadata)
 
-        if source is not None:
-            entry.source = source
+            if source is not None:
+                entry.source = source
 
-        entry.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            entry.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        saved = self.save()
-        if not saved:
-            return False, "Не удалось сохранить обновлённую память на диск.", None
+            saved = self.save()
+            if not saved:
+                return False, "Не удалось сохранить обновлённую память на диск.", None
 
-        return True, f"Запись #{entry.id} успешно обновлена.", entry
+            return True, f"Запись #{entry.id} успешно обновлена.", entry
 
     def delete(self, target: Union[int, str]) -> Tuple[bool, str]:
         """
@@ -488,54 +505,56 @@ class PersistentMemory:
         if not target and target != 0:
             return False, "Укажите номер или текст записи для удаления."
 
-        # 1. Попытка удаления по точному ID
-        target_id_str = None
-        if isinstance(target, int):
-            target_id_str = str(target)
-        else:
-            t_str = str(target).strip()
-            id_match = re.match(r"^[#№]?(\d+)$", t_str)
-            if id_match:
-                target_id_str = str(int(id_match.group(1)))
+        with self._lock:
+            # 1. Попытка удаления по точному ID
+            target_id_str = None
+            if isinstance(target, int):
+                target_id_str = str(target)
+            else:
+                t_str = str(target).strip()
+                id_match = re.match(r"^[#№]?(\d+)$", t_str)
+                if id_match:
+                    target_id_str = str(int(id_match.group(1)))
 
-        if target_id_str is not None:
-            for idx, m in enumerate(self._entries):
-                if str(m.id) == target_id_str:
-                    removed = self._entries.pop(idx)
-                    self.save()
-                    return True, f"Удалил запись #{removed.id} из памяти: \"{removed.content}\""
-
-        # 2. Поиск по текстовому совпадению
-        target_norm = normalize_for_comparison(str(target))
-        if not target_norm:
-            return False, "Укажите непустой текст для удаления."
-
-        matching_indices = []
-        for idx, m in enumerate(self._entries):
-            if target_norm in normalize_for_comparison(m.content):
-                matching_indices.append(idx)
-
-        if not matching_indices:
             if target_id_str is not None:
-                return False, f"Запись с номером #{target_id_str} не найдена в памяти."
-            return False, f"Запись, содержащая \"{target}\", не найдена в памяти."
+                for idx, m in enumerate(self._entries):
+                    if str(m.id) == target_id_str:
+                        removed = self._entries.pop(idx)
+                        self.save()
+                        return True, f"Удалил запись #{removed.id} из памяти: \"{removed.content}\""
 
-        if len(matching_indices) == 1:
-            removed = self._entries.pop(matching_indices[0])
-            self.save()
-            return True, f"Удалил запись #{removed.id} из памяти: \"{removed.content}\""
+            # 2. Поиск по текстовому совпадению
+            target_norm = normalize_for_comparison(str(target))
+            if not target_norm:
+                return False, "Укажите непустой текст для удаления."
 
-        # Несколько совпадений
-        matched_entries = [self._entries[i] for i in matching_indices]
-        entries_str = ", ".join(f"#{m.id} (\"{m.content[:30]}...\")" for m in matched_entries[:3])
-        return False, f"Найдено несколько записей: {entries_str}. Укажите точный номер записи (например, 'забудь: #{matched_entries[0].id}')."
+            matching_indices = []
+            for idx, m in enumerate(self._entries):
+                if target_norm in normalize_for_comparison(m.content):
+                    matching_indices.append(idx)
+
+            if not matching_indices:
+                if target_id_str is not None:
+                    return False, f"Запись с номером #{target_id_str} не найдена в памяти."
+                return False, f"Запись, содержащая \"{target}\", не найдена в памяти."
+
+            if len(matching_indices) == 1:
+                removed = self._entries.pop(matching_indices[0])
+                self.save()
+                return True, f"Удалил запись #{removed.id} из памяти: \"{removed.content}\""
+
+            # Несколько совпадений
+            matched_entries = [self._entries[i] for i in matching_indices]
+            entries_str = ", ".join(f"#{m.id} (\"{m.content[:30]}...\")" for m in matched_entries[:3])
+            return False, f"Найдено несколько записей: {entries_str}. Укажите точный номер записи (например, 'забудь: #{matched_entries[0].id}')."
 
     def clear(self) -> Tuple[bool, str]:
         """Очищает всю долговременную память."""
-        count = len(self._entries)
-        self._entries.clear()
-        self.save()
-        return True, f"Долговременная память очищена (удалено записей: {count})."
+        with self._lock:
+            count = len(self._entries)
+            self._entries.clear()
+            self.save()
+            return True, f"Долговременная память очищена (удалено записей: {count})."
 
     # -------------------------------------------------------------------------
     # Поиск и фильтрация
@@ -558,28 +577,29 @@ class PersistentMemory:
         norm_source = source.strip().lower() if source else None
         filter_tags = [t.strip().lower() for t in tags if t.strip()] if tags else None
 
-        for m in self._entries:
-            # Фильтр по типу
-            if norm_type and m.type.lower() != norm_type:
-                continue
-
-            # Фильтр по источнику
-            if norm_source and m.source.lower() != norm_source:
-                continue
-
-            # Фильтр по тегам (хотя бы один совпавший тег)
-            if filter_tags:
-                entry_tags_lower = [t.lower() for t in m.tags]
-                if not any(ft in entry_tags_lower for ft in filter_tags):
+        with self._lock:
+            for m in self._entries:
+                # Фильтр по типу
+                if norm_type and m.type.lower() != norm_type:
                     continue
 
-            # Фильтр по тексту запроса
-            if words:
-                norm_content = normalize_for_comparison(m.content)
-                if not any(w in norm_content for w in words):
+                # Фильтр по источнику
+                if norm_source and m.source.lower() != norm_source:
                     continue
 
-            results.append(m)
+                # Фильтр по тегам (хотя бы один совпавший тег)
+                if filter_tags:
+                    entry_tags_lower = [t.lower() for t in m.tags]
+                    if not any(ft in entry_tags_lower for ft in filter_tags):
+                        continue
+
+                # Фильтр по тексту запроса
+                if words:
+                    norm_content = normalize_for_comparison(m.content)
+                    if not any(w in norm_content for w in words):
+                        continue
+
+                results.append(m)
 
         return results
 
@@ -629,10 +649,12 @@ class PersistentMemory:
         )
 
     def __len__(self) -> int:
-        return len(self._entries)
+        with self._lock:
+            return len(self._entries)
 
     def __iter__(self):
-        return iter(self._entries)
+        with self._lock:
+            return iter(list(self._entries))
 
     def __repr__(self) -> str:
         return f"<PersistentMemory path='{self.storage_path}' entries={len(self._entries)}>"

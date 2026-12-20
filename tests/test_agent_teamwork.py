@@ -51,7 +51,12 @@ class TestAgentTeamwork(unittest.TestCase):
         self.registry.register(ResearchAgent(output_dir=self.tmp_path / "research", project_path=self.tmp_path))
         self.registry.register(DocumentAgent(output_dir=self.tmp_path / "documents"))
 
+        from tools.dispatcher import set_confirmation_handler
+        set_confirmation_handler(lambda tool, kwargs: True)
+
     def tearDown(self):
+        from tools.dispatcher import set_confirmation_handler
+        set_confirmation_handler(None)
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def test_normalize_step_formats(self):

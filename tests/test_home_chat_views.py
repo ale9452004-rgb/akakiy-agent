@@ -7,7 +7,7 @@ import os
 import sys
 import tkinter as tk
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 WORKSPACE = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WORKSPACE not in sys.path:
@@ -187,19 +187,28 @@ class TestHomeAndChatInAkakiyGUI(unittest.TestCase):
         self.agent = MagicMock()
         self.voice = MagicMock()
         self.voice.is_running = False
+        self.comfyui_mgr = MagicMock()
+
+        self._hotkey_patcher = patch("gui.GlobalHotKeyManager")
+        self._hotkey_patcher.start()
 
         self.gui = AkakiyGUI(
             self.root,
             agent=self.agent,
             household=self.household,
             memory=self.memory,
-            voice=self.voice
+            voice=self.voice,
+            comfyui_mgr=self.comfyui_mgr
         )
         self.root.update_idletasks()
 
     def tearDown(self):
         try:
             self.gui.destroy()
+        except Exception:
+            pass
+        try:
+            self._hotkey_patcher.stop()
         except Exception:
             pass
         try:

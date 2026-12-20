@@ -12,24 +12,15 @@
 from typing import Any, Dict, Optional
 import re
 
-CALL_PREFIX_REGEX = re.compile(
-    r"^(?:(?:акакий|пожалуйста|плиз|давай(?:те)?|а\s+давай(?:те)?|слушай(?:те)?)[,\s:]*)+",
-    re.IGNORECASE
-)
-
-NON_IMAGE_TARGET_PATTERN = re.compile(
-    r"^(?:файл\w*|папк\w*|директори\w*|скрипт\w*|код\w*|класс\w*|функци\w*|модул\w*|тест\w*|коммит\w*|документ\w*|таблиц\w*|презентаци\w*|слайд\w*|исследован\w*|анализ\w*|задач\w*|заметк\w*|напоминан\w*|список\w*|списк\w*|план\w*|проект\w*|текст\w*|стать\w*|стих\w*|сказк\w*|рассказ\w*|истори\w*|эссе|поэм\w*|диалог\w*|ответ\w*|сообщен\w*|html\w*|css\w*|html-?форм\w*|веб-?форм\w*|api\b|бд\b|баз\w*|описан\w*|сценари\w*|промпт\w*|prompt\w*|python\w*|питон\w*|javascript\w*|js\b|typescript\w*|ts\b|программ\w*|алгоритм\w*|словами\b|парол\w*|настройк\w*|конфиг\w*|ветк\w*|репозитори\w*|уведомлен\w*)\b",
-    re.IGNORECASE
+from tools.router_image import (
+    CALL_PREFIX_REGEX,
+    NON_IMAGE_TARGET_PATTERN,
+    strip_call_prefixes,
+    ImageRoutingMixin,
 )
 
 
-def strip_call_prefixes(text: str) -> str:
-    """Удаляет обращения и вводные слова вежливости в начале запроса."""
-    stripped = CALL_PREFIX_REGEX.sub("", text).strip()
-    return stripped if stripped else text
-
-
-class CommandRouter:
+class CommandRouter(ImageRoutingMixin):
     """
     Детерминированный маршрутизатор команд.
 
@@ -37,8 +28,15 @@ class CommandRouter:
     и возвращает структурированное решение о маршрутизации.
     """
 
-    def __init__(self, edit_planner: Optional[Any] = None):
+    def __init__(
+        self,
+        edit_planner: Optional[Any] = None,
+        intent_classifier: Optional[Any] = None,
+        enable_intent_model: bool = True,
+    ):
         self._edit_planner = edit_planner
+        self._intent_classifier = intent_classifier
+        self.enable_intent_model = bool(enable_intent_model)
         self._init_patterns()
 
     def strip_call_prefixes(self, text: str) -> str:
@@ -260,6 +258,7 @@ class CommandRouter:
 
         return None
 
+
     def match_plan(self, user_input: str) -> Optional[Dict[str, Any]]:
         """
         Проверяет, является ли запрос командой создания или управления планом.
@@ -306,6 +305,7 @@ class CommandRouter:
 
         return None
 
+
     def match_subagent(self, user_input: str) -> Optional[Dict[str, Any]]:
         """
         Проверяет явный вызов специализированного sub-agent'а.
@@ -318,6 +318,7 @@ class CommandRouter:
         if not raw_trimmed:
             return None
 
+
         m = self.subagent_explicit_p.match(raw_trimmed)
         if m:
             agent_name = m.group(1).strip().lower()
@@ -329,6 +330,7 @@ class CommandRouter:
                     "task": task_text
                 }
         return None
+
 
     def match_presentation(self, user_input: str) -> Optional[Dict[str, Any]]:
         """
@@ -343,6 +345,7 @@ class CommandRouter:
         raw_trimmed = user_input.strip()
         if not raw_trimmed:
             return None
+
 
         body = strip_call_prefixes(raw_trimmed)
 
@@ -379,6 +382,7 @@ class CommandRouter:
 
         return None
 
+
     def match_document(self, user_input: str) -> Optional[Dict[str, Any]]:
         """
         Проверяет, является ли запрос командой создания документа (.docx).
@@ -393,6 +397,7 @@ class CommandRouter:
         raw_trimmed = user_input.strip()
         if not raw_trimmed:
             return None
+
 
         body = strip_call_prefixes(raw_trimmed)
 
@@ -429,6 +434,61 @@ class CommandRouter:
 
         return None
 
+    def match_web_artifact(self, user_input: str) -> Optional[Dict[str, Any]]:
+        """
+        Проверяет, является ли запрос командой создания локального HTML веб-артефакта (WebArtifactAgent):
+        квиз/викторина, флэш-карточки, автономное HTML мини-приложение.
+        """
+        raw_trimmed = user_input.strip()
+        if not raw_trimmed:
+            return None
+        low_full = raw_trimmed.lower()
+        if re.search(r"\b(?:unittest|pytest|юнит[\s\-]*тест|автотест)\b", low_full):
+            return None
+
+        body = strip_call_prefixes(raw_trimmed)
+        kind_group = (
+            r"(?:(?:интерактивн\w*|автономн\w*|локальн\w*|веб|html)\s+)?"
+            r"(?P<kind>викторин\w*|квиз\w*|фл[еэ]ш[\s\-]*карт\w*|карточк\w*\s+для\s+запоминан\w*"
+            r"|веб[\s\-]*приложен\w*|веб[\s\-]*артефакт\w*|мини[\s\-]*приложен\w*"
+            r"|html[\s\-]*(?:приложен\w*|страниц\w*|квиз\w*|калькулятор\w*|таймер\w*)"
+            r"|интерактивн\w*\s+(?:тест\w*|калькулятор\w*|таймер\w*|помодоро|доск\w*))"
+        )
+
+        verb_re = re.compile(
+            r"^(?:создай|создайте|создать|сделай|сделайте|сделать|сгенерируй|сгенерируйте|сгенерировать|подготовь|подготовьте|подготовить|напиши|напишите|написать|собери|собрать)"
+            r"(?:\s+мне)?\s+" + kind_group + r"(?:\s*(?:на\s+тему|про|по|о|об|для))?(?:\s*:\s*|[,\s]+)?(.*)$",
+            re.IGNORECASE,
+        )
+        m = verb_re.match(body)
+        if not m:
+            prefix_re = re.compile(
+                r"^" + kind_group + r"(?:\s*(?:на\s+тему|про|по|о|об|для))?(?:\s*:\s*|[,\s]+)(.+)$",
+                re.IGNORECASE,
+            )
+            m = prefix_re.match(body)
+
+        if not m:
+            return None
+
+        kind_txt = (m.group("kind") or "").lower()
+        remainder = (m.group(2) or "").strip().strip("\"'«»“”")
+        if re.search(r"(?:викторин|квиз|тест)", kind_txt):
+            kind = "quiz"
+        elif re.search(r"(?:фл[еэ]ш|карточ)", kind_txt):
+            kind = "flashcards"
+        else:
+            kind = "app"
+
+        prompt = remainder or kind_txt
+        return {
+            "action": "create",
+            "kind": kind,
+            "prompt": prompt,
+            "title": remainder or body,
+        }
+
+
     def match_research(self, user_input: str) -> Optional[Dict[str, Any]]:
         """
         Проверяет, является ли запрос командой проведения исследования (ResearchAgent).
@@ -443,6 +503,7 @@ class CommandRouter:
         raw_trimmed = user_input.strip()
         if not raw_trimmed:
             return None
+
 
         body = strip_call_prefixes(raw_trimmed)
 
@@ -481,6 +542,7 @@ class CommandRouter:
 
         return None
 
+
     def match_coding(self, user_input: str) -> Optional[Dict[str, Any]]:
         """
         Проверяет, является ли запрос командой для CodingAgent.
@@ -496,6 +558,7 @@ class CommandRouter:
         raw_trimmed = user_input.strip()
         if not raw_trimmed:
             return None
+
 
         body = strip_call_prefixes(raw_trimmed)
 
@@ -532,6 +595,7 @@ class CommandRouter:
 
         return None
 
+
     def match_file(self, user_input: str) -> Optional[Dict[str, Any]]:
         """
         Проверяет, является ли запрос командой для FileAgent.
@@ -553,6 +617,7 @@ class CommandRouter:
         raw_trimmed = user_input.strip()
         if not raw_trimmed:
             return None
+
 
         body = strip_call_prefixes(raw_trimmed)
 
@@ -629,6 +694,51 @@ class CommandRouter:
                 "task": body
             }
 
+        # 5.1 Архивы, дубликаты и сортировка папок (Этап 41)
+        if re.match(r"^(?:отмени|отменить|верни)\s+(?:последнюю\s+)?сортировк\w*", body, re.IGNORECASE):
+            return {"action": "undo_sort", "prompt": body, "task": body}
+
+        m_sort = re.match(
+            r"^(?:отсортируй|отсортировать|разложи|упорядочи)\s+(?:файлы\s+в\s+папке\s+|файлы\s+в\s+|папку\s+|директорию\s+)?(.+?)(?:\s+по\s+типам)?$",
+            body,
+            re.IGNORECASE,
+        )
+        if m_sort:
+            return {"action": "sort", "file": m_sort.group(1).strip().strip("\"'"), "prompt": body, "task": body}
+
+        if re.search(r"\b(?:найди\s+дубликат\w*|поиск\s+дубликат\w*|одинаковые\s+файлы)\b", body, re.IGNORECASE):
+            m_dup = re.search(r"(?:в\s+папке|в\s+директории|в)\s+([^\s\"']+|\"[^\"]+\"|'[^']+')\s*$", body, re.IGNORECASE)
+            folder_val = m_dup.group(1).strip().strip("\"'") if m_dup else "."
+            return {"action": "duplicates", "file": folder_val, "prompt": body, "task": body}
+
+        m_ext = re.match(
+            r"^(?:распакуй|распаковать|извлеки|unzip|extract)\s+(?:архив\s+)?([^\s]+)(?:\s+(?:в|to)\s+([^\s]+))?$",
+            body,
+            re.IGNORECASE,
+        )
+        if m_ext:
+            return {
+                "action": "extract",
+                "source": m_ext.group(1).strip(),
+                "destination": m_ext.group(2).strip() if m_ext.group(2) else None,
+                "prompt": body,
+                "task": body,
+            }
+
+        m_arc = re.match(
+            r"^(?:упакуй|заархивируй|архивируй|сделай\s+архив|создай\s+(?:zip|архив)|zip)\s+(.+?)\s+(?:в|to|как)\s+(?:архив\s+|файл\s+)?([^\s]+)$",
+            body,
+            re.IGNORECASE,
+        )
+        if m_arc:
+            return {
+                "action": "archive",
+                "sources": [s.strip().strip("\"'") for s in re.split(r"[,;]+", m_arc.group(1)) if s.strip()],
+                "destination": m_arc.group(2).strip().strip("\"'"),
+                "prompt": body,
+                "task": body,
+            }
+
         # 6. Шаблоны создания файла: "создай / запиши файл <path> с содержимым <content>"
         create_pattern = re.compile(
             r"^(?:создай|создать|запиши|записать|create|write)(?:\s+мне)?\s+(?:файл\s+)([^\s:]+)(?:\s*:\s*|\s+(?:с\s+содержимым|содержимое)\s+)(.+)$",
@@ -644,482 +754,59 @@ class CommandRouter:
                 "task": body
             }
 
+        # 7. Склейка PDF: "объедини/склей pdf a.pdf, b.pdf в out.pdf"
+        m_pdf_merge = re.match(
+            r"^(?:объедини|склей|слей|merge)\s+pdf\s+(?:файлы\s+)?(.+?)\s+(?:в|to|как)\s+(.+)$",
+            body,
+            re.IGNORECASE,
+        )
+        if m_pdf_merge:
+            return {
+                "action": "merge_pdfs",
+                "sources": [s.strip().strip("\"'") for s in re.split(r"[,;]+", m_pdf_merge.group(1)) if s.strip()],
+                "destination": m_pdf_merge.group(2).strip().strip("\"'"),
+                "prompt": body,
+                "task": body,
+            }
+
+        # 8. Извлечение страниц PDF: "извлеки страницы 1,3 из pdf doc.pdf [в out.pdf]"
+        m_pdf_ext = re.match(
+            r"^(?:извлеки|вырежи|разбей|extract)\s+(?:страниц\w*\s+)?(?:([0-9,\-\s]+)\s+)?(?:из\s+)?(?:pdf\s+)?([^\s\"']+\.pdf)(?:\s+(?:в|to)\s+([^\s\"']+\.pdf))?$",
+            body,
+            re.IGNORECASE,
+        )
+        if m_pdf_ext:
+            return {
+                "action": "extract_pdf_pages",
+                "pages": (m_pdf_ext.group(1) or "1").strip(),
+                "source": m_pdf_ext.group(2).strip().strip("\"'"),
+                "destination": (m_pdf_ext.group(3) or "").strip().strip("\"'") or None,
+                "prompt": body,
+                "task": body,
+            }
+
         return None
 
-    def match_image(self, user_input: str) -> Optional[Dict[str, Any]]:
-        """
-        Проверяет, является ли запрос командой генерации изображения,
-        и извлекает параметры (prompt, aspect_ratio, width, height, count).
-        """
+    def match_spreadsheet(self, user_input: str) -> Optional[Dict[str, Any]]:
+        """Распознаёт команды создания Excel-таблиц (.xlsx) для SpreadsheetAgent."""
         raw_trimmed = user_input.strip()
         if not raw_trimmed:
             return None
-
-        # Нормализованная проверка обращения в начале: "Акакий, ...", "Пожалуйста, ..."
         body = strip_call_prefixes(raw_trimmed)
-
-        # 1. Проверяем наличие управляющего глагола генерации/рисования в начале
-        verb_pattern = re.compile(
-            r"^(?:(?:давай(?:те)?|а\s+давай(?:те)?|можешь|можете|сможешь|сможете|попробуй|попробуйте)\s+)?"
-            r"(?:создай|создайте|создать|создадим"
-            r"|сген[еи]рируй|сген[еи]рируйте|сген[еи]рировать|сген[еи]рируем"
-            r"|сделай|сделайте|сделать|сделаем"
-            r"|нарисуй|нарисуйте|нарисовать|нарисуем"
-            r"|изобрази|изобразите|изобразить|изобразим"
-            r"|отрисуй|отрисуйте|отрисовать|отрисуем)"
-            r"(?:\s+мне)?(?:[,\s]+пожалуйста)?(?:\s*:\s*|[,\s]+)",
-            re.IGNORECASE
-        )
-        verb_match = verb_pattern.match(body)
-        if not verb_match:
-            return None
-
-        is_pure_draw = bool(re.match(
-            r"^(?:(?:давай(?:те)?|а\s+давай(?:те)?|можешь|можете|сможешь|сможете|попробуй|попробуйте)\s+)?"
-            r"(?:нарисуй|нарисуйте|нарисовать|нарисуем"
-            r"|изобрази|изобразите|изобразить|изобразим"
-            r"|отрисуй|отрисуйте|отрисовать|отрисуем"
-            r"|сген[еи]рируй|сген[еи]рируйте|сген[еи]рировать|сген[еи]рируем)\b",
+        m = re.match(
+            r"^(?:создай|создайте|создать|сделай|сделайте|сделать|сгенерируй|собери|построй)"
+            r"(?:\s+мне)?\s+(?:excel[\s\-]*таблиц\w*|xlsx[\s\-]*таблиц\w*|таблиц\w*\s+excel|электронн\w*\s+таблиц\w*|таблиц\w*\s+в\s+excel)"
+            r"(?:\s*(?:на\s+тему|про|по|для))?(?:\s*:\s*|[,\s]+)?(.*)$",
             body,
-            re.IGNORECASE
-        ))
-
-        remainder = body[verb_match.end():].strip()
-        if not remainder:
-            return None
-
-        # Исключаем запросы к файловой системе, коду и бытовым сущностям
-        if NON_IMAGE_TARGET_PATTERN.match(remainder):
-            return None
-
-        # Инициализация параметров по умолчанию
-        aspect_ratio = "square"
-        width = 1024
-        height = 1024
-        count = 1
-
-        # 2.1. Поиск явного разрешения WxH (например: 1280x720, 1024х1024, 800*600)
-        wxh_match = re.search(r"\b(\d{3,4})\s*[xхXХ*×]\s*(\d{3,4})\b", remainder)
-        if wxh_match:
-            rw, rh = int(wxh_match.group(1)), int(wxh_match.group(2))
-            from tools.agents.image import safe_validate_resolution
-            width, height = safe_validate_resolution(rw, rh)
-            aspect_ratio = "custom"
-            remainder = remainder[:wxh_match.start()] + " " + remainder[wxh_match.end():]
-
-        # Общий паттерн служебных существительных (изображение, картинка, рисунок, арт, фото и т.д.)
-        img_noun = r"(?:изображен\w*|картин\w*|рисун\w*|иллюстрац\w*|арт\w*|фото\w*|постер\w*|штук\w*|шт)"
-
-        # 2.2. Поиск количества изображений (цифры или словесные числительные 1..4)
-        count_noun_pattern = re.compile(
-            rf"\b(\d+|одно|один|одну|два|две|три|четыре|пару|пара)\s+(?:(?:квадратн\w*|широк\w*|горизонтальн\w*|альбомн\w*|пейзажн\w*|вертикальн\w*|портретн\w*|landscape|portrait|16:9|9:16|1:1)\s+)?{img_noun}\b",
-            re.IGNORECASE
+            re.IGNORECASE,
         )
-        count_match = count_noun_pattern.search(remainder)
-        if not count_match:
-            count_match = re.match(
-                rf"^(\d+|одно|один|одну|два|две|три|четыре|пару|пара)\s+{img_noun}\b",
-                remainder,
-                re.IGNORECASE
-            )
-
-        if count_match:
-            raw_c = count_match.group(1).lower()
-            word_map = {
-                "один": 1, "одно": 1, "одну": 1,
-                "два": 2, "две": 2, "три": 3, "четыре": 4,
-                "пару": 2, "пара": 2
-            }
-            if raw_c in word_map:
-                count = word_map[raw_c]
-            else:
-                try:
-                    count = int(raw_c)
-                except ValueError:
-                    count = 1
-            from tools.agents.image import safe_validate_count
-            count = safe_validate_count(count)
-            c_start = count_match.start(1)
-            c_end = count_match.end(1)
-            remainder = remainder[:c_start] + " " + remainder[c_end:]
-
-        # 2.3. Поиск ориентации / пресета (если не было явного WxH)
-        has_aspect_preset = False
-        if aspect_ratio != "custom":
-            # Landscape
-            m_land = re.search(
-                rf"\b(широк\w*|горизонтальн\w*|альбомн\w*|пейзажн\w*|landscape|16:9)\s+{img_noun}\b"
-                rf"|\b{img_noun}\s+(широк\w*|горизонтальн\w*|альбомн\w*|пейзажн\w*)\b"
-                r"|,\s*(широк\w*|горизонтальн\w*|landscape|16:9)\s*$"
-                r"|\b(landscape|16:9)\b",
-                remainder,
-                re.IGNORECASE
-            )
-            if m_land:
-                aspect_ratio = "landscape"
-                has_aspect_preset = True
-                width = 1216
-                height = 832
-                for g_idx in range(1, 5):
-                    if m_land.group(g_idx):
-                        remainder = remainder[:m_land.start(g_idx)] + " " + remainder[m_land.end(g_idx):]
-                        break
-            else:
-                # Portrait
-                m_port = re.search(
-                    rf"\b(вертикальн\w*|портретн\w*|portrait|9:16)\s+{img_noun}\b"
-                    rf"|\b{img_noun}\s+(вертикальн\w*|портретн\w*)\b"
-                    r"|,\s*(вертикальн\w*|портретн\w*|portrait|9:16)\s*$"
-                    r"|\b(portrait|9:16)\b",
-                    remainder,
-                    re.IGNORECASE
-                )
-                if m_port:
-                    aspect_ratio = "portrait"
-                    has_aspect_preset = True
-                    width = 832
-                    height = 1216
-                    for g_idx in range(1, 5):
-                        if m_port.group(g_idx):
-                            remainder = remainder[:m_port.start(g_idx)] + " " + remainder[m_port.end(g_idx):]
-                            break
-                else:
-                    # Square
-                    m_sq = re.search(
-                        rf"\b(квадратн\w*|квадрат|1:1)\s+{img_noun}\b"
-                        rf"|\b{img_noun}\s+(квадратн\w*|квадрат|1:1)\b"
-                        r"|,\s*(квадратн\w*|квадрат|1:1)\s*$"
-                        r"|\b(1:1)\b",
-                        remainder,
-                        re.IGNORECASE
-                    )
-                    if m_sq:
-                        aspect_ratio = "square"
-                        has_aspect_preset = True
-                        width = 1024
-                        height = 1024
-                        for g_idx in range(1, 5):
-                            if m_sq.group(g_idx):
-                                remainder = remainder[:m_sq.start(g_idx)] + " " + remainder[m_sq.end(g_idx):]
-                                break
-
-        # 2.4. Удаление ведущих служебных существительных (изображение, картинка и т.д.)
-        noun_pattern = re.compile(
-            rf"^\s*{img_noun}(?:\s*:\s*|[,\s]+|$)",
-            re.IGNORECASE
-        )
-        has_leading_img_noun = bool(noun_pattern.search(remainder))
-        remainder = noun_pattern.sub(" ", remainder)
-
-        # 2.5. Очистка предлогов и концевой пунктуации
-        clean_prompt = remainder.strip().lstrip(":").strip()
-        clean_prompt = re.sub(r"^(?:мне|пожалуйста)[,\s]+", "", clean_prompt, flags=re.IGNORECASE).strip()
-        clean_prompt = clean_prompt.strip(".,;:!? \"'«»“”")
-
-        if len(clean_prompt) < 2:
+        if not m:
+            m = re.match(r"^(?:excel|xlsx|spreadsheet)(?:\s*:\s*|[,\s]+)(.+)$", body, re.IGNORECASE)
+        if not m:
             return None
+        prompt = (m.group(1) or "").strip().strip("\"'«»“”") or body
+        return {"action": "create", "prompt": prompt, "title": prompt}
 
-        # Для не-рисовальных глаголов (создай, сделай)
-        # цель должна быть явно визуальной:
-        # либо служебное существительное (изображение, фото, картинка, арт и т.д.),
-        # либо явное разрешение / пресет ориентации / количество изображений.
-        if not is_pure_draw:
-            if not has_leading_img_noun and not count_match and not has_aspect_preset and aspect_ratio != "custom":
-                return None
-
-        return {
-            "action": "generate",
-            "prompt": clean_prompt,
-            "aspect_ratio": aspect_ratio,
-            "width": width,
-            "height": height,
-            "count": count
-        }
-
-    def match_image_feedback(
-        self,
-        user_input: str,
-        last_image: Optional[Dict[str, Any]] = None
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Распознаёт замечания, критику и запросы на исправление ранее сгенерированного изображения:
-        - "Ты сгенерировал двух котов, а я просил одного и рыжего"
-        - "Тут два кота вместо одного, переделай"
-        - "Не тот цвет, кот должен быть рыжим"
-        - "Переделай изображение: только один кот и ярко-рыжий"
-        - "На картинке ошибка, я просил одного кота"
-        """
-        raw = user_input.strip()
-        cleaned = strip_call_prefixes(raw)
-
-        # Прямые директивы модификации/удаления относятся к редактированию (Scenario C)
-        if re.search(r"\b(?:отредактируй|поправь|скорректируй|доработай|модифицируй)\b", cleaned, re.IGNORECASE):
-            return None
-        if re.search(r"^(?:убери|удали|сотри|поменяй|измени|замени|перекрась|добавь|дорисуй|пририсуй|вставь|помести)\b", cleaned, re.IGNORECASE):
-            return None
-
-        has_gen_verb = bool(re.search(
-            r"\b(?:сген[еи]рировал\w*|нарисовал\w*|создал\w*|отрисовал\w*|сделал\w*|выдал\w*|вышло|получилось)\b",
-            cleaned,
-            re.IGNORECASE
-        ))
-        has_img_noun = bool(re.search(
-            r"\b(?:на\s+картинк\w*|на\s+изображен\w*|на\s+рисунк\w*|на\s+фото\w*|картинк\w*|изображен\w*|рисун\w*|арт\b)\b",
-            cleaned,
-            re.IGNORECASE
-        ))
-        has_critique_phrase = bool(re.search(
-            r"\b(?:а\s+я\s+просил\w*|я\s+(?:же\s+)?просил\w*|но\s+я\s+просил\w*|вместо\s+одн\w*|не\s+тот\b|не\s+то\b|неправильн\w*|ошибк\w*|лишн\w*|не\s+подходит|не\s+нравит\w*|не\s+устроил\w*|плохо\b|ужасн\w*|почему\s+(?:тут|на\s+картинке|два))\b",
-            cleaned,
-            re.IGNORECASE
-        ))
-        has_revision_verb = bool(re.search(
-            r"\b(?:переделай\w*|перерисуй\w*|переген[еи]рируй\w*|исправь\w*|сделай\s+заново|повтори\s+генерац\w*)\b",
-            cleaned,
-            re.IGNORECASE
-        ))
-        has_count_discrepancy = bool(re.search(
-            r"\b(?:двух\s+кот\w*.*просил\s+одн\w*|два\s+кот\w*.*одн\w*|двух\s+.*одн\w*|два\s+вместо\s+одного|лишн\w*\s+кот\w*)\b",
-            cleaned,
-            re.IGNORECASE
-        ))
-
-        is_critique = (
-            has_count_discrepancy
-            or (has_gen_verb and has_critique_phrase)
-            or (has_img_noun and has_critique_phrase)
-            or (has_revision_verb and (last_image is not None or has_img_noun))
-            or (has_critique_phrase and last_image is not None)
-        )
-
-        if not is_critique:
-            return None
-
-        # Проверяем наличие конкретных уточняющих характеристик
-        has_specific_constraint = bool(re.search(
-            r"\b(?:одн[аоуеим]|одного|рыж\w*|оранжев\w*|бел\w*|черн\w*|чёрн\w*|сер\w*|на\s+пляж\w*|у\s+мор\w*|кот\w*|собак\w*|замок\w*|машин\w*)\b",
-            cleaned,
-            re.IGNORECASE
-        ))
-
-        last_prompt = ""
-        last_width = None
-        last_height = None
-        last_aspect = None
-        if last_image:
-            if isinstance(last_image, dict):
-                last_prompt = last_image.get("prompt") or last_image.get("clean_prompt") or ""
-                last_width = last_image.get("width")
-                last_height = last_image.get("height")
-                last_aspect = last_image.get("aspect_ratio")
-            elif hasattr(last_image, "get"):
-                last_prompt = last_image.get("prompt", "")
-                last_width = last_image.get("width")
-                last_height = last_image.get("height")
-                last_aspect = last_image.get("aspect_ratio")
-
-        is_actionable = (has_specific_constraint or has_revision_verb or has_count_discrepancy)
-
-        if is_actionable:
-            merged_prompt = f"{last_prompt}, {cleaned}".strip(" ,") if last_prompt else cleaned
-            return {
-                "action": "revise",
-                "is_revision": True,
-                "prompt": merged_prompt,
-                "original_prompt": last_prompt,
-                "critique_details": cleaned,
-                "width": last_width,
-                "height": last_height,
-                "aspect_ratio": last_aspect,
-                "count": 1
-            }
-
-        return {
-            "action": "clarify",
-            "is_revision": False,
-            "user_critique": cleaned,
-            "original_prompt": last_prompt
-        }
-
-    def classify_image_edit_type(self, text: str) -> str:
-        """
-        Классифицирует тип запроса на модификацию изображения.
-        Использует семантический разбор EditPlanner.
-        """
-        if not hasattr(self, "_edit_planner"):
-            from tools.edit_planner import EditPlanner
-            self._edit_planner = EditPlanner()
-        plan = self._edit_planner.plan(text)
-        return plan.action_type
-
-    def match_image_edit(
-        self,
-        user_input: str,
-        last_image: Optional[Any] = None
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Универсально распознаёт намерения редактирования ранее созданного изображения (Scenario C):
-        - изменение формы, размера, пропорций ("сделай кота стройнее", "измени форму крыши");
-        - изменение позы ("поменяй позу кота на сидячую", "оставь всё как есть, поменяй только позу");
-        - изменение цвета, окраса, материалов ("сделай кота рыжим", "перекрась машину в синий");
-        - изменение освещения, погоды, времени суток ("измени освещение на закатное", "добавь туман");
-        - изменение фона и локации ("измени фон на лес", "поменяй фон на море");
-        - изменение стиля ("сделай замок более готическим", "в стиле аниме");
-        - добавление / замена / удаление элементов ("убери лишнего кота", "добавь шляпу").
-        """
-        raw = user_input.strip()
-        cleaned = strip_call_prefixes(raw)
-
-        # 0. Запросы на создание нового изображения с нуля (Scenario A) никогда не относятся к edit
-        if re.search(
-            r"^(?:(?:давай(?:те)?|а\s+давай(?:те)?|можешь|можете|сможешь|сможете|попробуй|попробуйте)\s+)?"
-            r"(?:сген[еи]рируй\w*|создай\w*|нарисуй\w*|изобрази\w*|отрисуй\w*)\b",
-            cleaned,
-            re.IGNORECASE
-        ):
-            return None
-
-        if re.search(
-            r"^сделай\s+(?:мне\s+)?(?:картинк\w*|изображен\w*|фото\w*|рисун\w*|арт\b|иллюстрац\w*|постер\w*)\b",
-            cleaned,
-            re.IGNORECASE
-        ):
-            return None
-
-        # 1. Проверяем наличие контекста изображения или явного упоминания в запросе
-        has_img_noun = bool(re.search(
-            r"\b(?:на\s+картинк\w*|в\s+картинк\w*|на\s+изображен\w*|в\s+изображен\w*|на\s+рисунк\w*|в\s+рисунк\w*|на\s+фото\w*|в\s+фото\w*|в\s+кадре|картинк\w*|изображен\w*|рисун\w*|фото\w*)\b",
-            cleaned,
-            re.IGNORECASE
-        ))
-
-        has_last_image = False
-        source_image_path = None
-        last_prompt = ""
-        last_width = None
-        last_height = None
-        last_aspect = None
-
-        if last_image is None:
-            if hasattr(self, "image_context") and self.image_context:
-                last_image = self.image_context
-            elif getattr(self, "last_image", None):
-                last_image = self.last_image
-
-        if last_image is not None:
-            if hasattr(last_image, "get_active_image_path"):
-                source_image_path = last_image.get_active_image_path(validate_disk=False)
-                last_prompt = last_image.get_active_prompt()
-                has_last_image = bool(source_image_path or last_prompt)
-            elif isinstance(last_image, dict):
-                last_prompt = last_image.get("prompt") or last_image.get("clean_prompt") or ""
-                last_width = last_image.get("width")
-                last_height = last_image.get("height")
-                last_aspect = last_image.get("aspect_ratio")
-                created = last_image.get("created_files") or []
-                source_image_path = created[0] if created else last_image.get("source_image_path")
-                has_last_image = bool(source_image_path or last_prompt)
-
-        # Если нет ни активного изображения, ни упоминания картинки в тексте — это не Scenario C
-        if not has_last_image and not has_img_noun:
-            return None
-
-        # 2. Исключаем не связанные с изображениями задачи (задачи, заметки, код, файлы, системные команды)
-        if NON_IMAGE_TARGET_PATTERN.search(cleaned):
-            return None
-
-        # 3. Маркеры намерений редактирования
-        # А. "Оставь всё как есть, поменяй только..."
-        m_keep = bool(re.search(
-            r"\bоставь\s+(?:вс[её]\s+)?как\s+есть[,\s]+(?:поменяй|измени|сделай|замени|только)\b",
-            cleaned,
-            re.IGNORECASE
-        ))
-
-        # Б. Прямые глаголы и намерения редактирования изображения
-        m_explicit_edit = bool(re.search(
-            r"\b(?:отредактируй|поправь|скорректируй|доработай|модифицируй)\b",
-            cleaned,
-            re.IGNORECASE
-        )) and (has_img_noun or has_last_image)
-
-        # В. Указание на отсутствующий / недостающий объект
-        m_missing_obj = bool(re.search(
-            r"\b(?:нет\b|не\s+хватает|отсутствует|не\s+видно|не\s+появил\w*|где\b|забыл\w*)\b.*?\b(?:чтобы\s+(?:была|был|было|были|появил\w*)|добавь|дорисуй|пририсуй|вставь|помести|расположи|сделай|отредактируй)\b",
-            cleaned,
-            re.IGNORECASE
-        )) and (has_img_noun or has_last_image)
-
-        # Г. Глаголы модификации в начале фразы
-        m_action_verb = re.search(
-            r"^(?:поменяй|измени|замени|перекрась|сделай|добавь|дорисуй|пририсуй|вставь|помести|расположи|надень|наложи|убери|удали|сотри|стереть|увеличь|уменьши|осветли|затемни|поверни|разверни|перемести)\b(?:\s+(?:мне\s+)?(.+))?$",
-            cleaned,
-            re.IGNORECASE
-        )
-
-        is_edit_candidate = False
-        if m_keep or m_explicit_edit or m_missing_obj:
-            is_edit_candidate = True
-        elif m_action_verb:
-            remainder = m_action_verb.group(1) or ""
-            # Проверяем, что цель модификации не относится к коду, файлам, спискам
-            if not NON_IMAGE_TARGET_PATTERN.search(remainder):
-                if not re.search(r"\b(?:задач\w*|заметк\w*|напоминан\w*|список\w*|файл\w*|коммит\w*|парол\w*|репозитор\w*|ветк\w*)\b", remainder, re.IGNORECASE):
-                    is_edit_candidate = True
-        elif (has_img_noun or has_last_image) and re.search(
-            r"\b(?:поменяй|измени|замени|перекрась|сделай|добавь|дорисуй|пририсуй|вставь|помести|расположи|нарисуй|убери|удали|отредактируй|поправь|скорректируй|доработай)\b",
-            cleaned,
-            re.IGNORECASE
-        ):
-            if not NON_IMAGE_TARGET_PATTERN.search(cleaned):
-                if not re.search(r"\b(?:задач\w*|заметк\w*|напоминан\w*|список\w*|файл\w*|коммит\w*|парол\w*|репозитор\w*|ветк\w*)\b", cleaned, re.IGNORECASE):
-                    is_edit_candidate = True
-
-        if not is_edit_candidate:
-            return None
-
-        # Если нет активного изображения, проверяем наличие явного контекста (на картинке / в изображении)
-        if not has_last_image:
-            has_explicit_context = bool(
-                m_keep or m_explicit_edit or re.search(
-                    r"\b(?:на\s+картинк\w*|в\s+картинк\w*|на\s+изображен\w*|в\s+изображен\w*|на\s+рисунк\w*|в\s+рисунк\w*|на\s+фото\w*|в\s+фото\w*|в\s+кадре)\b",
-                    cleaned,
-                    re.IGNORECASE
-                )
-            )
-            if not has_explicit_context:
-                return None
-
-        # 4. Формирование плана через EditPlanner
-        if getattr(self, "_edit_planner", None) is None:
-            from tools.edit_planner import EditPlanner
-            self._edit_planner = EditPlanner()
-
-        plan = self._edit_planner.plan(
-            instruction=cleaned,
-            base_prompt=last_prompt,
-            active_image_path=source_image_path
-        )
-
-        return {
-            "action": "edit",
-            "edit_type": plan.action_type,
-            "edit_instruction": cleaned,
-            "prompt": plan.compiled_prompt,
-            "negative_prompt": plan.compiled_negative,
-            "original_prompt": last_prompt,
-            "source_image_path": source_image_path,
-            "source_image": source_image_path,
-            "denoise": plan.denoise,
-            "recommended_mode": plan.recommended_mode,
-            "requires_specialized_model": plan.requires_specialized_model,
-            "what_to_change": plan.what_to_change,
-            "what_to_keep": plan.what_to_keep,
-            "width": last_width,
-            "height": last_height,
-            "aspect_ratio": last_aspect,
-            "count": 1
-        }
 
     def choose_tool(self, user_input: str) -> Dict[str, Any]:
         """
@@ -1282,11 +969,235 @@ class CommandRouter:
             elif action == "search":
                 return {"tool": "recall_memory", "arguments": {"query": mem.get("query", "")}}
 
+        # =================================================
+        # 7.5 Расходы (Expenses)
+        # =================================================
+        exp_res = self._match_expense_tool(raw_clean)
+        if exp_res:
+            return exp_res
+
+        # =================================================
+        # 8. Учебно-инженерные инструменты (Study & Math)
+        # =================================================
+        study_res = self._match_study_tool(raw_clean)
+        if study_res:
+            return study_res
+
+        # =================================================
+        # 9. Управление Windows, окнами и буфером (System)
+        # =================================================
+        sys_res = self._match_system_tool(raw_clean)
+        if sys_res:
+            return sys_res
+
         # По умолчанию детерминированный инструмент не выбран
         return {
             "tool": None,
             "arguments": {}
         }
+
+    def _match_system_tool(self, raw_clean: str) -> Optional[Dict[str, Any]]:
+        """Распознаёт команды запуска программ, управления окнами, буфера, медиа, системы и скриншотов."""
+        low = raw_clean.lower().strip(" .!?")
+
+        if low in ("статус системы", "состояние системы", "нагрузка на систему", "загрузка процессора"):
+            return {"tool": "system_status", "arguments": {}}
+
+        if low in ("сделай скриншот", "снимок экрана", "скриншот", "сфотографируй экран", "сними экран"):
+            return {"tool": "take_screenshot", "arguments": {"window": ""}}
+
+        m_shot = re.match(r"^(?:сделай\s+скриншот|снимок|сними)\s+окн[ао]\s+(.+)$", raw_clean, re.IGNORECASE)
+        if m_shot:
+            return {"tool": "take_screenshot", "arguments": {"window": m_shot.group(1).strip()}}
+
+        if low in ("включи тёмную тему", "включи темную тему", "тёмная тема windows", "темная тема windows"):
+            return {"tool": "set_windows_theme", "arguments": {"theme": "dark"}}
+        if low in ("включи светлую тему", "светлая тема windows"):
+            return {"tool": "set_windows_theme", "arguments": {"theme": "light"}}
+
+        m_vol = re.match(r"^(?:поставь|установи|сделай)\s+громкость(?:\s+на)?\s+(\d{1,3})\s*%?$", low)
+        if m_vol:
+            return {"tool": "set_volume", "arguments": {"level": int(m_vol.group(1))}}
+
+        if low in ("сделай громче", "громче", "прибавь звук"):
+            return {"tool": "control_media", "arguments": {"action": "volume_up"}}
+        if low in ("сделай тише", "тише", "убавь звук"):
+            return {"tool": "control_media", "arguments": {"action": "volume_down"}}
+        if low in ("выключи звук", "без звука", "включи звук", "мут", "mute"):
+            return {"tool": "control_media", "arguments": {"action": "mute"}}
+        if low in ("пауза", "поставь на паузу", "продолжи воспроизведение", "плей пауза"):
+            return {"tool": "control_media", "arguments": {"action": "play_pause"}}
+        if low in ("следующий трек", "дальше трек", "переключи на следующий трек"):
+            return {"tool": "control_media", "arguments": {"action": "next"}}
+        if low in ("предыдущий трек", "верни прошлый трек"):
+            return {"tool": "control_media", "arguments": {"action": "previous"}}
+
+        m_set = re.match(r"^(?:открой\s+)?(?:настройки|параметры)\s+(?:windows\s+)?([a-zа-яё\-]+)$", low)
+        if m_set and m_set.group(1) not in ("акакия", "программы"):
+            page_cand = m_set.group(1).strip()
+            if page_cand in ("wifi", "wi-fi", "вайфай", "сеть", "блютуз", "bluetooth", "звук", "экран", "монитор", "уведомления", "питание", "батарея", "приложения", "память", "приватность", "обновление", "обновления", "персонализация"):
+                return {"tool": "open_windows_settings", "arguments": {"page": page_cand}}
+
+        if low in ("заблокируй компьютер", "блокировка экрана", "заблокируй экран"):
+            return {"tool": "power_control", "arguments": {"action": "lock"}}
+
+        if low in ("включи диктофон", "запиши голос", "начни запись голоса", "запись голоса"):
+            return {"tool": "start_voice_recording", "arguments": {}}
+        if low in ("выключи диктофон", "останови запись", "стоп диктофон", "останови запись голоса"):
+            return {"tool": "stop_voice_recording", "arguments": {}}
+        if low in ("выключи компьютер", "выключение компьютера"):
+            return {"tool": "power_control", "arguments": {"action": "shutdown"}}
+        if low in ("перезагрузи компьютер", "перезагрузка компьютера"):
+            return {"tool": "power_control", "arguments": {"action": "restart"}}
+        if low in ("отмени выключение", "отмени перезагрузку", "отмена выключения"):
+            return {"tool": "power_control", "arguments": {"action": "cancel"}}
+
+        if low in ("покажи рабочий стол", "рабочий стол", "сверни все окна"):
+            return {"tool": "show_desktop", "arguments": {}}
+
+        if low in ("список окон", "покажи окна", "покажи открытые окна", "открытые окна", "какие окна открыты"):
+            return {"tool": "list_windows", "arguments": {}}
+
+        if low in ("прочитай буфер обмена", "что в буфере обмена", "покажи буфер обмена"):
+            return {"tool": "read_clipboard", "arguments": {}}
+
+        m_copy = re.match(
+            r"^(?:скопируй|положи|сохрани)\s+(?:в\s+буфер(?:\s+обмена)?)\s*[:\-]?\s*(.+)$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_copy:
+            return {"tool": "copy_text", "arguments": {"text": m_copy.group(1).strip()}}
+
+        m_side = re.match(
+            r"^(?:поставь|перемести|сдвинь|прижми)\s+(?:окно\s+)?(.+?)\s+(?:на|в)\s+(левую|правую)\s+(?:половину|часть)(?:\s+экрана)?$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_side:
+            side = "left" if m_side.group(2).lower().startswith("лев") else "right"
+            return {"tool": "control_window", "arguments": {"name": m_side.group(1).strip(), "action": side}}
+
+        m_win = re.match(
+            r"^(сверни|разверни|переключись\s+на|активируй|фокус\s+на)\s+(?:окно\s+)?(.+)$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_win:
+            verb = m_win.group(1).lower()
+            act = "minimize" if verb.startswith("сверн") else ("maximize" if verb.startswith("разверн") else "focus")
+            return {"tool": "control_window", "arguments": {"name": m_win.group(2).strip(), "action": act}}
+
+        m_close = re.match(
+            r"^(?:закрой|закрыть)\s+(?:программу\s+|приложение\s+|окно\s+)?(.+)$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_close:
+            target = m_close.group(1).strip().strip("\"'«»")
+            if target and not re.search(r"\b(?:файл|документ|вкладку|акаки)\b", target, re.IGNORECASE):
+                return {"tool": "close_program", "arguments": {"name": target}}
+
+        m_open = re.match(
+            r"^(?:открой|запусти)\s+(?:мне\s+)?(?:программу\s+|приложение\s+)?(.+)$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_open:
+            target = m_open.group(1).strip().strip("\"'«»")
+            if target and not re.search(
+                r"(?:\.[a-z0-9]{1,5}$|https?://|[\\/]|файл\w*|папк\w*|директор\w*|сайт\w*|страниц\w*|список|задач\w*|заметк\w*|субагент\w*)",
+                target,
+                re.IGNORECASE,
+            ):
+                return {"tool": "open_program", "arguments": {"name": target}}
+
+        return None
+
+
+    def _match_study_tool(self, raw_clean: str) -> Optional[Dict[str, Any]]:
+        """Распознаёт точные математические, графические, конвертационные и календарные команды."""
+        # 1. График функции: "построй график y = x^2 - 4 [от -5 до 5]"
+        m_plot = re.match(
+            r"^(?:построй|нарисуй|сделай|покажи)\s+(?:мне\s+)?график(?:\s+функци[ий])?\s*[:\-]?\s*(.+)$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_plot:
+            body = m_plot.group(1).strip()
+            start_x, end_x = -10.0, 10.0
+            m_range = re.search(
+                r"\bот\s+([+-]?\d+(?:[.,]\d+)?)\s+до\s+([+-]?\d+(?:[.,]\d+)?)\s*$",
+                body,
+                re.IGNORECASE,
+            )
+            if m_range:
+                start_x = float(m_range.group(1).replace(",", "."))
+                end_x = float(m_range.group(2).replace(",", "."))
+                body = body[:m_range.start()].strip()
+            if body:
+                formulas = [f.strip() for f in re.split(r"[;,]\s*(?=[yf\d(a-zA-Z]|sin|cos|tan|tg|sqrt)", body) if f.strip()]
+                return {
+                    "tool": "plot_functions",
+                    "arguments": {
+                        "formulas": formulas or [body],
+                        "start": start_x,
+                        "end": end_x,
+                    },
+                }
+
+        # 2. Конвертер величин: "переведи 100 км/ч в м/с"
+        m_conv = re.match(
+            r"^(?:переведи|конвертируй|преобразуй)\s+([+-]?\d+(?:[.,]\d+)?)\s+([^\s]+(?:\s+в\s+час)?)\s+(?:в|во)\s+(.+)$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_conv:
+            return {
+                "tool": "convert_units",
+                "arguments": {
+                    "value": m_conv.group(1).strip(),
+                    "source": m_conv.group(2).strip(),
+                    "target": m_conv.group(3).strip().rstrip("?.!"),
+                },
+            }
+
+        # 3. Решение уравнений и калькулятор: "реши уравнение ...", "посчитай ..."
+        m_eq = re.match(
+            r"^(?:реши(?:\s+мне)?\s+уравнение|реши)\s*[:\-]?\s*(.+=.+)$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_eq:
+            return {"tool": "calculate_math", "arguments": {"expression": m_eq.group(1).strip().rstrip("?.!")}}
+
+        m_calc = re.match(
+            r"^(?:посчитай|вычисли|сколько\s+будет)\s*[:\-]?\s*(.+)$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_calc:
+            expr = m_calc.group(1).strip().rstrip("?.!")
+            if re.search(r"[\d%+\-*/^=]", expr):
+                return {"tool": "calculate_math", "arguments": {"expression": expr}}
+
+        # 4. Календарное событие: "создай событие [в календаре] <название> на <время>"
+        m_cal = re.match(
+            r"^(?:создай|добавь)\s+(?:мне\s+)?событие(?:\s+в\s+календар[еь])?\s+(.+?)\s+(?:на|в)\s+(завтра\s+в\s+\d{1,2}[:.]\d{2}|сегодня\s+в\s+\d{1,2}[:.]\d{2}|\d{2}\.\d{2}\.\d{4}(?:\s+\d{1,2}:\d{2})?|через\s+\d+\s+\w+.*)$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_cal:
+            return {
+                "tool": "create_calendar_event",
+                "arguments": {
+                    "title": m_cal.group(1).strip().strip("\"'«»"),
+                    "when": m_cal.group(2).strip(),
+                },
+            }
+
+        return None
+
 
     def route(self, user_input: str, last_image: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
@@ -1327,6 +1238,14 @@ class CommandRouter:
             return {
                 "type": "image",
                 **edit_route
+            }
+
+        # 0.2 Проверяем обучение макрокомандам и поправкам ("когда я говорю...", "я имел в виду...")
+        macro_route = self.match_macro_teach(cleaned)
+        if macro_route:
+            return {
+                "type": "macro",
+                **macro_route
             }
 
         # 1. Проверяем команды памяти
@@ -1405,6 +1324,22 @@ class CommandRouter:
                     "prompt": task_txt,
                     "task": task_txt
                 }
+            elif subagent_route.get("agent") in ("web_artifact", "web", "html"):
+                task_txt = subagent_route.get("task", "")
+                return {
+                    "type": "web_artifact",
+                    "action": "create",
+                    "prompt": task_txt,
+                    "title": task_txt,
+                }
+            elif subagent_route.get("agent") in ("spreadsheet", "excel", "xlsx"):
+                task_txt = subagent_route.get("task", "")
+                return {
+                    "type": "spreadsheet",
+                    "action": "create",
+                    "prompt": task_txt,
+                    "title": task_txt,
+                }
             return {
                 "type": "subagent",
                 **subagent_route
@@ -1424,6 +1359,22 @@ class CommandRouter:
             return {
                 "type": "document",
                 **doc_route
+            }
+
+        # 6.5. Проверяем создание веб-артефактов (WebArtifactAgent Fast-Path)
+        web_route = self.match_web_artifact(cleaned)
+        if web_route:
+            return {
+                "type": "web_artifact",
+                **web_route
+            }
+
+        # 6.6. Проверяем создание Excel-таблиц (SpreadsheetAgent Fast-Path)
+        sheet_route = self.match_spreadsheet(cleaned)
+        if sheet_route:
+            return {
+                "type": "spreadsheet",
+                **sheet_route
             }
 
         # 7. Проверяем проведение исследований (Research Sub-Agent Fast-Path)
@@ -1458,6 +1409,17 @@ class CommandRouter:
                 **image_route
             }
 
+        # 10.5 Неполные слоты ("напомни позвонить маме" без времени, "потратил 300 рублей" без категории)
+        pending = self.match_incomplete_slot(cleaned)
+        if pending:
+            return pending
+
+        # 10.6 Второй эшелон: оффлайн ML-классификатор интентов (IntentClassifier)
+        if self.enable_intent_model and len(cleaned.split()) <= 7:
+            ml_route = self._match_via_intent_model(cleaned)
+            if ml_route:
+                return ml_route
+
         # 11. Естественный язык / сложные запросы -> Native Tool Calling
         return {
             "type": None,
@@ -1465,6 +1427,168 @@ class CommandRouter:
             "arguments": {}
         }
 
+    def match_incomplete_slot(self, cleaned: str) -> Optional[Dict[str, Any]]:
+        """Распознаёт команды, в которых не хватает обязательного слота (время/категория)."""
+        # 1. Напоминание без времени
+        m_rem = re.match(
+            r"^(?:напомни|создай\s+напоминание)(?:\s+мне)?\s+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_rem:
+            body = m_rem.group(1).strip().rstrip("?.!")
+            has_time_hint = bool(re.search(
+                r"(?:\b(?:через|завтра|послезавтра|сегодня|утром|вечером|дн[её]м|ночью|кажд\w*)\b|\bв\s+\d{1,2}|\d{1,2}[:.]\d{2}|\d{2}\.\d{2})",
+                body,
+                re.IGNORECASE,
+            ))
+            is_knowledge_q = bool(re.match(
+                r"^(?:о\s+ч[её]м|что\s+такое|кто\s+так(?:ой|ая|ие)|формул\w*|теорем\w*|правил\w*|как\s+)",
+                body,
+                re.IGNORECASE,
+            ))
+            if body and not has_time_hint and not is_knowledge_q:
+                return {
+                    "type": "pending_slot",
+                    "slot_kind": "reminder_time",
+                    "data": {"text": body},
+                    "question": f"Когда напомнить «{body}»?",
+                    "suggestions": ["Через 10 минут", "Через час", "Завтра в 9:00"],
+                }
+
+        # 2. Расход без категории ("я потратил 300 рублей")
+        m_exp = re.match(
+            r"^(?:я\s+)?потратил[а]?\s+(\d+(?:[.,]\d+)?)\s*(?:руб(?:л[еяьй]*)?|р\.?)?$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_exp:
+            amt = m_exp.group(1).strip()
+            return {
+                "type": "pending_slot",
+                "slot_kind": "expense_category",
+                "data": {"amount": amt},
+                "question": f"На что вы потратили {amt} руб.? Укажите категорию.",
+                "suggestions": ["Еда", "Транспорт", "Покупки"],
+            }
+
+        return None
+
+    def _match_via_intent_model(self, cleaned: str) -> Optional[Dict[str, Any]]:
+        """Классифицирует короткие разговорные/ошибочные фразы через локальный IntentClassifier."""
+        # Не перехватываем явные вопросы знаний, приветствия или проектные команды
+        if re.match(r"^(?:кто|что\s+такое|почему|зачем|объясни|расскажи|напиши\s+код|создай\s+файл|как\s+(?:твои\s+)?дела|привет|здравствуй|спасибо)\b", cleaned, re.IGNORECASE):
+            return None
+        try:
+            clf = self._intent_classifier
+            if clf is None:
+                from tools.intent_classifier import get_intent_classifier
+                clf = get_intent_classifier()
+                self._intent_classifier = clf
+            pred = clf.predict(cleaned)
+            if not pred.is_confident:
+                return None
+            if pred.intent == "recall_memory":
+                return {"type": "memory", "action": "recall", "via_intent_model": True}
+            safe_tool_intents = {
+                "daily_briefing", "list_tasks", "list_reminders", "list_notes",
+                "system_status", "list_windows", "show_desktop", "show_expenses",
+            }
+            if pred.intent in safe_tool_intents:
+                return {
+                    "type": "tool",
+                    "tool": pred.intent,
+                    "arguments": {},
+                    "via_intent_model": True,
+                    "confidence": pred.confidence,
+                }
+        except Exception:
+            return None
+        return None
+
+    def match_macro_teach(self, cleaned: str) -> Optional[Dict[str, Any]]:
+        """Распознаёт обучение пользовательской макрокоманде и явную поправку."""
+        # 1. "когда я говорю <trigger>, <actions>"
+        m_when = re.match(
+            r"^(?:когда\s+я\s+(?:говорю|скажу|пишу|напишу)|если\s+я\s+(?:говорю|скажу))\s+[\"«']?(.+?)[\"»']?\s*(?:,|—|-|:|то)\s+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_when:
+            trig = m_when.group(1).strip().strip("\"'«»")
+            acts = m_when.group(2).strip()
+            if trig and acts:
+                return {"action": "teach", "trigger": trig, "actions": acts}
+
+        # 2. "запомни команду <trigger>: <actions>"
+        m_cmd = re.match(
+            r"^(?:запомни|создай|добавь)\s+(?:мою\s+)?(?:макрокоманду|команду)\s+[\"«']?(.+?)[\"»']?\s*(?::|—|-|->|=>)\s*(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_cmd:
+            trig = m_cmd.group(1).strip().strip("\"'«»")
+            acts = m_cmd.group(2).strip()
+            if trig and acts:
+                return {"action": "teach", "trigger": trig, "actions": acts}
+
+        # 3. "покажи мои команды / список макрокоманд"
+        if re.match(r"^(?:покажи|список)\s+(?:мои\s+)?(?:макрокоманд\w*|своих\s+команд|пользовательских\s+команд)\s*$", cleaned, re.IGNORECASE):
+            return {"action": "list"}
+
+        # 4. "удали макрокоманду <target>"
+        m_del = re.match(r"^(?:удали|забудь)\s+(?:макрокоманду|команду)\s+(.+)$", cleaned, re.IGNORECASE)
+        if m_del:
+            return {"action": "delete", "target": m_del.group(1).strip().strip("\"'«»")}
+
+        # 5. "нет, я имел в виду <command>"
+        m_corr = re.match(
+            r"^(?:нет[,\s]+)?(?:я\s+имел[а]?\s+в\s+виду|имелось\s+в\s+виду)\s*[:,]?\s*(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_corr:
+            cmd = m_corr.group(1).strip()
+            if cmd:
+                return {"action": "correct", "command": cmd}
+
+        return None
+
+    def _match_expense_tool(self, raw_clean: str) -> Optional[Dict[str, Any]]:
+        """Распознаёт команды записи и просмотра расходов."""
+        m_add = re.match(
+            r"^(?:я\s+)?(?:потратил[а]?|запиши\s+расход|расход)\s+(\d+(?:[.,]\d+)?)\s*(?:руб(?:л[еяьй]*)?|р\.?)?\s+(?:на\s+)?(.+)$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_add:
+            cat = m_add.group(2).strip().rstrip(".,!?")
+            if cat and not re.fullmatch(r"(?:руб(?:л[еяьй]*)?|р\.?)", cat, re.IGNORECASE):
+                return {
+                    "tool": "add_expense",
+                    "arguments": {
+                        "amount": m_add.group(1).strip(),
+                        "category": cat,
+                    },
+                }
+
+        m_show = re.match(
+            r"^(?:покажи|выведи|сколько)\s+(?:мои\s+)?расход\w*(?:\s+за\s+(сегодня|день|неделю|месяц|вс[её]\s+время))?$",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if m_show:
+            raw_p = (m_show.group(1) or "месяц").lower()
+            if raw_p in ("сегодня", "день"):
+                p = "today"
+            elif "недел" in raw_p:
+                p = "week"
+            elif "вс" in raw_p:
+                p = "all"
+            else:
+                p = "month"
+            return {"tool": "show_expenses", "arguments": {"period": p}}
+        return None
 
 _router_instance: Optional[CommandRouter] = None
 

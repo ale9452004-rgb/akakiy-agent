@@ -468,28 +468,28 @@ class TextToSpeechEngine:
         if hasattr(self, "_current_stream") and self._current_stream is not None:
             try:
                 self._current_stream.abort()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"TTS: ошибка abort sounddevice stream: {e}")
 
         try:
             import sounddevice as sd
             sd.stop()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"TTS: ошибка sounddevice.stop(): {e}")
 
         # Если воспроизводит SAPI
         if self._speaker and self._is_speaking:
             try:
                 # SVSFPurgeBeforeSpeak = 2, SVSFlagsAsync = 1
                 self._speaker.Speak("", 2 | 1)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"TTS: ошибка остановки SAPI speaker: {e}")
 
         if self._engine and hasattr(self._engine, "stop"):
             try:
                 self._engine.stop()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"TTS: ошибка остановки pyttsx3 engine: {e}")
 
         self._is_speaking = False
 

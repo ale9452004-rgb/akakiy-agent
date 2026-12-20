@@ -115,10 +115,25 @@ class HomeView(BaseView):
         )
         day_bar.pack(fill="x", padx=20, pady=(0, 12))
 
-        # Сбор метрик дня
+        # Сбор метрик дня (строго read-only, без мутации напоминаний)
         pending_tasks = len(self.household.list_tasks(status="pending")["tasks"]) if self.household else 0
-        due_dict = self.household.check_due_reminders() if self.household and hasattr(self.household, "check_due_reminders") else {}
-        due_count = due_dict.get("due_count", 0) if isinstance(due_dict, dict) else 0
+        due_list = []
+        due_count = 0
+        if self.household:
+            if hasattr(self.household, "peek_due_reminders"):
+                raw_due_list = self.household.peek_due_reminders()
+                if isinstance(raw_due_list, list):
+                    due_list = raw_due_list
+                    due_count = len(due_list)
+            elif hasattr(self.household, "count_due_reminders"):
+                raw_due = self.household.count_due_reminders()
+                if isinstance(raw_due, int):
+                    due_count = raw_due
+            elif hasattr(self.household, "check_due_reminders"):
+                due_dict = self.household.check_due_reminders()
+                if isinstance(due_dict, dict):
+                    due_list = due_dict.get("reminders", []) or []
+                    due_count = int(due_dict.get("due_count", len(due_list)) or 0)
         total_lists = len(self.household.lists) if self.household and hasattr(self.household, "lists") else 0
         total_notes = len(self.household.notes) if self.household and hasattr(self.household, "notes") else 0
 
@@ -305,7 +320,7 @@ class HomeView(BaseView):
 
         rems_dict = self.household.list_reminders() if self.household and hasattr(self.household, "list_reminders") else {}
         rems = rems_dict.get("reminders", []) if isinstance(rems_dict, dict) else []
-        due_ids = {r.get("id") for r in due_dict.get("due_reminders", [])} if isinstance(due_dict, dict) else set()
+        due_ids = {r.get("id") for r in due_list if isinstance(r, dict)}
 
         if not rems:
             tk.Label(

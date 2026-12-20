@@ -14,8 +14,10 @@
 import io
 import os
 import re
+import shutil
 import time
 import uuid
+import xml.etree.ElementTree as ET
 import xml.sax.saxutils as saxutils
 import zipfile
 from pathlib import Path
@@ -644,6 +646,189 @@ class PresentationAgent(SubAgent):
         return target_path
 
     # =========================================================================
+    # Чтение и инкрементальная правка .pptx с резервным копированием (Этап 50)
+    # =========================================================================
+
+    @staticmethod
+    def _backup_file(src: Path, backup_dir: Optional[Union[str, Path]] = None) -> Path:
+        b_dir = Path(backup_dir) if backup_dir else Path("backups/edits")
+        b_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        b_path = b_dir / f"{src.stem}_{stamp}_{uuid.uuid4().hex[:6]}{src.suffix}.bak"
+        shutil.copy2(src, b_path)
+        return b_path
+
+    def read_presentation(self, file_path: Union[str, Path]) -> AgentResult:
+        """Читает слайды и текстовые блоки существующей презентации .pptx."""
+        p = Path(file_path)
+        if not p.is_file():
+            return AgentResult.fail(error=f"Презентация не найдена: {p}")
+        a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                slide_names = [n for n in zf.namelist() if re.fullmatch(r"ppt/slides/slide(\d+)\.xml", n)]
+                slide_names.sort(key=lambda n: int(re.search(r"slide(\d+)\.xml$", n).group(1)))
+                slides_out: List[Dict[str, Any]] = []
+                for idx, sname in enumerate(slide_names, start=1):
+                    root = ET.fromstring(zf.read(sname))
+                    lines: List[str] = []
+                    for p_el in root.findall(f".//{a_ns}p"):
+                        txt = "".join(t.text or "" for t in p_el.iter(f"{a_ns}t")).strip()
+                        if txt:
+                            lines.append(txt)
+                    slides_out.append({"slide_number": idx, "lines": lines})
+            return AgentResult.ok(
+                message=f"Презентация '{p.name}' прочитана (слайдов: {len(slides_out)}).",
+                data={"path": str(p), "slides": slides_out, "slides_count": len(slides_out)},
+            )
+        except Exception as exc:
+            return AgentResult.fail(error=f"Ошибка чтения .pptx: {exc}")
+
+    def append_slide(
+        self,
+        file_path: Union[str, Path],
+        title: str,
+        blocks: Optional[List[str]] = None,
+        backup_dir: Optional[Union[str, Path]] = None,
+    ) -> AgentResult:
+        """Добавляет новый слайд в конец существующей .pptx презентации с сохранением бэкапа."""
+        p = Path(file_path)
+        if not p.is_file():
+            return AgentResult.fail(error=f"Презентация не найдена: {p}")
+
+        try:
+            b_path = self._backup_file(p, backup_dir=backup_dir)
+            body_blocks = [str(b) for b in (blocks or []) if str(b).strip()] or [title]
+            body_paragraphs = "\n          ".join(
+                f'<a:p><a:r><a:rPr lang="ru-RU" sz="2000"><a:solidFill><a:srgbClr val="1E293B"/></a:solidFill></a:rPr>'
+                f'<a:t>• {_xml_escape(b)}</a:t></a:r></a:p>'
+                for b in body_blocks
+            )
+            with zipfile.ZipFile(p, "r") as zin:
+                names = zin.namelist()
+                nums = [int(re.search(r"slide(\d+)\.xml$", n).group(1)) for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
+                next_num = (max(nums) + 1) if nums else 1
+
+                pres_xml = zin.read("ppt/presentation.xml").decode("utf-8")
+                pres_rels = zin.read("ppt/_rels/presentation.xml.rels").decode("utf-8")
+                ct_xml = zin.read("[Content_Types].xml").decode("utf-8")
+
+                rid_nums = [int(m) for m in re.findall(r'Id="rId(\d+)"', pres_rels)]
+                next_rid = f"rId{(max(rid_nums) + 1) if rid_nums else 1}"
+                sld_ids = [int(m) for m in re.findall(r'<p:sldId[^>]+id="(\d+)"', pres_xml)]
+                next_sld_id = (max(sld_ids) + 1) if sld_ids else 256
+
+                new_slide_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="838200" y="550000"/><a:ext cx="10515600" cy="1100000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+        <p:txBody><a:bodyPr anchor="t"/><a:lstStyle/><a:p><a:r><a:rPr lang="ru-RU" sz="3200" b="1"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill></a:rPr><a:t>{_xml_escape(title)}</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="3" name="Content"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="838200" y="1800000"/><a:ext cx="10515600" cy="4400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+        <p:txBody><a:bodyPr anchor="t"/><a:lstStyle/>{body_paragraphs}</p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr><a:masterClrMap/></p:clrMapOvr>
+</p:sld>"""
+                new_slide_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout2.xml"/>
+</Relationships>"""
+
+                pres_xml_new = pres_xml.replace(
+                    "</p:sldIdLst>",
+                    f'  <p:sldId id="{next_sld_id}" r:id="{next_rid}"/>\n  </p:sldIdLst>',
+                    1,
+                )
+                pres_rels_new = pres_rels.replace(
+                    "</Relationships>",
+                    f'  <Relationship Id="{next_rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide{next_num}.xml"/>\n</Relationships>',
+                    1,
+                )
+                ct_new = ct_xml.replace(
+                    "</Types>",
+                    f'  <Override PartName="/ppt/slides/slide{next_num}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>\n</Types>',
+                    1,
+                )
+
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+                    for item in zin.infolist():
+                        if item.filename == "ppt/presentation.xml":
+                            zout.writestr(item, pres_xml_new.encode("utf-8"))
+                        elif item.filename == "ppt/_rels/presentation.xml.rels":
+                            zout.writestr(item, pres_rels_new.encode("utf-8"))
+                        elif item.filename == "[Content_Types].xml":
+                            zout.writestr(item, ct_new.encode("utf-8"))
+                        else:
+                            zout.writestr(item, zin.read(item.filename))
+                    zout.writestr(f"ppt/slides/slide{next_num}.xml", new_slide_xml.encode("utf-8"))
+                    zout.writestr(f"ppt/slides/_rels/slide{next_num}.xml.rels", new_slide_rels.encode("utf-8"))
+
+            tmp = p.with_suffix(".tmp")
+            tmp.write_bytes(buf.getvalue())
+            os.replace(tmp, p)
+            return AgentResult.ok(
+                message=f"В '{p.name}' добавлен слайд #{next_num}. Бэкап: {b_path.name}",
+                created_files=[str(p)],
+                artifacts=[Artifact.from_presentation(path=str(p), name=p.name)],
+                data={"path": str(p), "backup_path": str(b_path), "slide_number": next_num},
+            )
+        except Exception as exc:
+            return AgentResult.fail(error=f"Ошибка добавления слайда в .pptx: {exc}")
+
+    def replace_text(
+        self,
+        file_path: Union[str, Path],
+        old_text: str,
+        new_text: str,
+        backup_dir: Optional[Union[str, Path]] = None,
+    ) -> AgentResult:
+        """Заменяет текст во всех слайдах .pptx с сохранением бэкапа."""
+        p = Path(file_path)
+        if not p.is_file():
+            return AgentResult.fail(error=f"Презентация не найдена: {p}")
+        if not old_text:
+            return AgentResult.fail(error="Искомый текст (old_text) не может быть пустым.")
+        try:
+            b_path = self._backup_file(p, backup_dir=backup_dir)
+            replacements = 0
+            old_esc = _xml_escape(old_text)
+            new_esc = _xml_escape(new_text)
+            buf = io.BytesIO()
+            with zipfile.ZipFile(p, "r") as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+                for item in zin.infolist():
+                    raw = zin.read(item.filename)
+                    if re.fullmatch(r"ppt/slides/slide\d+\.xml", item.filename):
+                        s_xml = raw.decode("utf-8")
+                        cnt = s_xml.count(old_esc)
+                        if cnt:
+                            replacements += cnt
+                            s_xml = s_xml.replace(old_esc, new_esc)
+                        raw = s_xml.encode("utf-8")
+                    zout.writestr(item, raw)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_bytes(buf.getvalue())
+            os.replace(tmp, p)
+            return AgentResult.ok(
+                message=f"В презентации '{p.name}' выполнено замен: {replacements}. Бэкап: {b_path.name}",
+                created_files=[str(p)],
+                data={"path": str(p), "backup_path": str(b_path), "replacements": replacements},
+            )
+        except Exception as exc:
+            return AgentResult.fail(error=f"Ошибка замены текста в .pptx: {exc}")
+
+    # =========================================================================
     # Основной контракт выполнения SubAgent.run()
     # =========================================================================
 
@@ -660,6 +845,25 @@ class PresentationAgent(SubAgent):
         if not self.enabled:
             return AgentResult.fail(
                 error=f"Sub-agent '{self.name}' отключен."
+            )
+
+        action = str(context.get("action") or "create").strip().lower()
+        target_pptx = context.get("file") or context.get("path") or (context.files[0] if context.files else None)
+        if action == "read" and target_pptx:
+            return self.read_presentation(target_pptx)
+        if action in ("append", "append_slide") and target_pptx:
+            return self.append_slide(
+                target_pptx,
+                title=str(context.get("title") or context.task or "Новый слайд"),
+                blocks=context.get("blocks"),
+                backup_dir=context.get("backup_dir"),
+            )
+        if action == "replace" and target_pptx:
+            return self.replace_text(
+                target_pptx,
+                str(context.get("old_text") or ""),
+                str(context.get("new_text") or ""),
+                backup_dir=context.get("backup_dir"),
             )
 
         task_str = str(context.task or "").strip()

@@ -30,6 +30,9 @@ from tools.agents.document import DocumentAgent
 from tools.agents.research import ResearchAgent
 from tools.agents.coding import CodingAgent
 from tools.agents.file import FileAgent
+from tools.agents.web_artifact import WebArtifactAgent
+from tools.agents.spreadsheet import SpreadsheetAgent
+from tools.agents.video import VideoAgent
 from tools.vram import VRAMManager, get_vram_manager, reset_vram_manager
 
 __all__ = [
@@ -48,6 +51,9 @@ __all__ = [
     "ResearchAgent",
     "CodingAgent",
     "FileAgent",
+    "WebArtifactAgent",
+    "SpreadsheetAgent",
+    "VideoAgent",
     "PipelineStep",
     "TeamworkPipeline",
     "run_agent_pipeline",

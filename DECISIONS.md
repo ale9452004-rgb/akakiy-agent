@@ -1406,6 +1406,47 @@
   * **Плюсы**: Полный цикл визуальной обратной связи (`inspect_image` $\to$ `edit_image` с `mask_bbox` $\to$ inpainting в ComfyUI); сохранение фона вне маски; отсутствие конфликтов VRAM на 8 GB GPU; обратная совместимость с существующими тестами `CommandRouter` и `missing_model`.
   * **Минусы**: Для живой работы на GPU требуются отдельные локальные веса (`ollama pull qwen3-vl:4b`, SDXL Inpaint / ControlNet чекпоинты по выбору пользователя).
 
+---
+
+## ADR-050: Аудит безопасности, унификация реестров агентов/визуальных ядер и модульная декомпозиция
+
+* **Статус**: Принято
+* **Контекст**:
+  Комплексный аудит выявил ряд накопленных дефектов и архитектурного дублирования: compound-операторы оболочки в безопасной оценке команд, обходы `PermissionManager` в прямых методах воркеров, рекурсию fallback-роутинга изображений в `Agent.process()`, чтение-мутацию напоминаний в `HomeView`, утечки Tk `after`-таймеров, нарушение инварианта `eq`/`hash` в `CompatibleType`, дублирование классов `AgentRegistry` (`agents/` и `tools/agents/`), дублирующее legacy-ядро `AkakiyCloud` и перегруженные монолиты (`gui.py`, `tools/agents/image.py`, `tools/router.py`).
+* **Решение**:
+  1. **Безопасность и изоляция**: Ужесточены проверки `PermissionManager` и `terminal.py` (запрет compound-операторов в `SAFE`, отказ при отсутствии интерактивного подтверждения для `HIGH`/`CRITICAL`, защита `.env`/`.git`/секретов в `FileAgent`, `CodingAgent`, `HouseholdAgent` и `image_tools`), бэкапы `edit_file` перенесены в `backups/edits/`, `HomeView` переведён на read-only `peek_due_reminders()`.
+  2. **Унификация реестров и контракта типов**: Выделены `agents/common.py` (`BaseAgentRegistry`, `build_subagent_context`) и `agents/adapter.py` (`SubAgentAdapter`); в `agents/bridge.py` `CompatibleType` заменён на каноническую строку `type` с метаданным `legacy_type == "tool"`.
+  3. **Консолидация визуального ядра и декомпозиция**: `ui/cloud.py` сведён к фасаду над `AkakiyCore`; выделены `tools/agents/comfyui_client.py`, `tools/agents/image_workflows.py`, `tools/router_image.py`, `ui/work_results.py`, `ui/gui_views_mixin.py` с сохранением 100% обратной совместимости публичных импортов.
+* **Последствия**:
+  * **Плюсы**: Устранены критические обходы безопасности, гонки и утечки Tk-таймеров; убрано дублирование реестров и визуальных движков при полном сохранении совместимости тестов и CLI/GUI.
+  * **Минусы**: Фасады реэкспорта временно сохраняются для обратной совместимости существующих точек вызова.
+
+---
+
+## ADR-051: Гибридный шлюз облачных LLM и Windows DPAPI-хранилище секретов (Этап 47)
+
+* **Статус**: Принято
+* **Контекст**:
+  Для сложных аналитических и генеративных запросов пользователю может требоваться подключение внешних OpenAI-совместимых провайдеров (DeepSeek, OpenRouter, Groq, GigaChat, YandexGPT, OpenAI) без потери режима Local-First и приватности.
+* **Решение**:
+  1. Реализованы [tools/cloud_llm.py](file:///c:/Akakiy%20agent/tools/cloud_llm.py) (`OpenAICompatibleClient`, `HybridLLMClient`, `CloudLLMError`) с режимами `local_only` (по умолчанию), `cloud_with_fallback`, `smart_hybrid` (код и локальные задачи → Ollama) и `cloud_only`.
+  2. API-ключи шифруются через Win32 DPAPI (`win32crypt.CryptProtectData`) в `data/secrets.bin` ([tools/secrets.py](file:///c:/Akakiy%20agent/tools/secrets.py)) и никогда не сохраняются открытым текстом в `settings.json`.
+  3. Добавлена защита приватности: `cloud_share_memory=False` отключает передачу `PersistentMemory` в облако (`tools/agent.py`), а `PermissionManager.set_cloud_privacy()` повышает риск чтения локальных файлов/буфера/скриншотов до `HIGH` с обязательным подтверждением.
+
+---
+
+## ADR-052: Детерминированное ядро UX/Windows/Study/ML-интентов v2.5 (Этапы 39–46, 48–50)
+
+* **Статус**: Принято
+* **Контекст**:
+  Требовалось расширить локальные возможности Акакия (мгновенная фотообработка, математика, управление Windows, макрокоманды/слоты, оффлайн-классификатор интентов, CSP-изолированные HTML-артефакты и Офис 2.0) с минимальными или нулевыми внешними зависимостями.
+* **Решение**:
+  1. Быстрые операции над изображениями вынесены на Pillow в [tools/image_pillow_ops.py](file:///c:/Akakiy%20agent/tools/image_pillow_ops.py) без выгрузки Ollama из VRAM.
+  2. Математика и учебные инструменты ([tools/study_tools.py](file:///c:/Akakiy%20agent/tools/study_tools.py)), системный контроль ([tools/pc_control.py](file:///c:/Akakiy%20agent/tools/pc_control.py), [tools/system_tools.py](file:///c:/Akakiy%20agent/tools/system_tools.py) с механизмом `screen_only` в `PermissionManager`), макросы/привычки/расходы ([tools/macros.py](file:///c:/Akakiy%20agent/tools/macros.py), [tools/household.py](file:///c:/Akakiy%20agent/tools/household.py)), оффлайн-классификатор интентов на NumPy ([tools/intent_classifier.py](file:///c:/Akakiy%20agent/tools/intent_classifier.py)) и голосовые отбивки/диктофон ([voice/cues.py](file:///c:/Akakiy%20agent/voice/cues.py), [voice/recorder.py](file:///c:/Akakiy%20agent/voice/recorder.py)) работают детерминированно без вызова LLM.
+  3. Расширен состав `AgentRegistry` новыми субагентами на чистом OpenXML / CSP-HTML: `WebArtifactAgent` ([tools/agents/web_artifact.py](file:///c:/Akakiy%20agent/tools/agents/web_artifact.py), строгий `Content-Security-Policy: default-src 'none'`), `SpreadsheetAgent` ([tools/agents/spreadsheet.py](file:///c:/Akakiy%20agent/tools/agents/spreadsheet.py) с белым списком формул) и `VideoAgent` ([tools/agents/video.py](file:///c:/Akakiy%20agent/tools/agents/video.py)).
+  4. Для чтения/инкрементальной правки `.docx`/`.pptx` используется OpenXML с обязательным `.bak`-бэкапом в `backups/edits/`, а PDF-операции в `FileAgent` поддерживают `pypdf` и pure-Python fallback.
+  5. Сетевые функции `ResearchAgent` ([tools/network_research.py](file:///c:/Akakiy%20agent/tools/network_research.py)) строго opt-in (`AppSettings.allow_network_tools = False` по умолчанию) и защищены от SSRF (`validate_public_url`).
+
 
 
 

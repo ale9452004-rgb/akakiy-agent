@@ -1,25 +1,34 @@
+import os
 from pathlib import Path
-import subprocess
-
+import py_compile
 
 from config import PROJECT_PATH
+
+IGNORED_VALIDATION_DIRS = {
+    ".venv",
+    "__pycache__",
+    ".git",
+    "workers",
+    "data",
+    "models",
+    "backups",
+    "scratch",
+    "node_modules",
+}
 
 
 def validate_project():
     """
-    Проверяет все Python-файлы проекта на синтаксические ошибки.
+    Проверяет Python-файлы проекта (исключая внешние воркеры, окружения и данные)
+    на синтаксические ошибки.
     """
-
     python_files = []
 
-    for file_path in PROJECT_PATH.rglob("*.py"):
-        if ".venv" in file_path.parts:
-            continue
-
-        if "__pycache__" in file_path.parts:
-            continue
-
-        python_files.append(file_path)
+    for dirpath, dirnames, filenames in os.walk(PROJECT_PATH):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_VALIDATION_DIRS)
+        for fname in filenames:
+            if fname.endswith(".py"):
+                python_files.append(Path(dirpath) / fname)
 
     python_files.sort()
 
@@ -35,42 +44,15 @@ def validate_project():
 
     for file_path in python_files:
         try:
-            result = subprocess.run(
-                [
-                    "python",
-                    "-m",
-                    "py_compile",
-                    str(file_path)
-                ],
-                cwd=PROJECT_PATH,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30
-            )
-
-            if result.returncode != 0:
-                errors.append({
-                    "file": str(
-                        file_path.relative_to(PROJECT_PATH)
-                    ),
-                    "error": result.stderr.strip()
-                })
-
-        except subprocess.TimeoutExpired:
+            py_compile.compile(str(file_path), doraise=True)
+        except py_compile.PyCompileError as error:
             errors.append({
-                "file": str(
-                    file_path.relative_to(PROJECT_PATH)
-                ),
-                "error": "Проверка выполнялась слишком долго."
+                "file": str(file_path.relative_to(PROJECT_PATH)),
+                "error": str(error.msg or error).strip()
             })
-
         except Exception as error:
             errors.append({
-                "file": str(
-                    file_path.relative_to(PROJECT_PATH)
-                ),
+                "file": str(file_path.relative_to(PROJECT_PATH)),
                 "error": str(error)
             })
 

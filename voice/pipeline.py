@@ -24,6 +24,7 @@ import time
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from voice.cleaner import clean_for_speech
+from voice.cues import VoiceCuePlayer
 from voice.stt import SpeechToTextEngine, strip_wake_word, correct_recognized_text
 from voice.tts import TextToSpeechEngine
 
@@ -103,7 +104,7 @@ def extract_speech_text(payload: Any) -> str:
         if "answer" in payload and payload["answer"]:
             return str(payload["answer"])
 
-        if p_type == "chat":
+        if p_type in ("chat", "macro"):
             return str(payload.get("answer", "") or payload.get("message", ""))
 
         # 2.2. Специализированные Sub-Agent'ы (image, presentation, document, research, coding, file, subagent)
@@ -272,12 +273,16 @@ class VoicePipeline:
         stt: Optional[SpeechToTextEngine] = None,
         tts: Optional[TextToSpeechEngine] = None,
         event_sink: Optional[Callable[[str, Dict[str, Any]], None]] = None,
-        model_path: Optional[str] = None
+        model_path: Optional[str] = None,
+        cue_player: Optional[VoiceCuePlayer] = None,
+        enable_audio_cues: bool = False,
     ):
         self.agent = agent
         self.stt = stt or SpeechToTextEngine(model_path=model_path)
         self.tts = tts or TextToSpeechEngine()
         self.event_sink = event_sink
+        self.enable_audio_cues = bool(enable_audio_cues)
+        self.cue_player = cue_player or VoiceCuePlayer(enabled=self.enable_audio_cues)
         self._state = "idle"
         self._lock = threading.Lock()
 
@@ -356,8 +361,15 @@ class VoicePipeline:
         # 2. Передача команды в Agent
         if self.agent:
             cmd_for_agent = clean_cmd if clean_cmd else recognized_text
+            if self.enable_audio_cues and self.cue_player:
+                try:
+                    self.cue_player.play("accepted")
+                except Exception:
+                    pass
             try:
-                result_payload = self.agent.process(cmd_for_agent)
+                from tools.permissions import bind_voice_input_context
+                with bind_voice_input_context(True):
+                    result_payload = self.agent.process(cmd_for_agent)
             except Exception as ag_ex:
                 logger.error(f"Ошибка агента при обработке голосового запроса '{cmd_for_agent}': {ag_ex}", exc_info=True)
                 result_payload = {

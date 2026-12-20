@@ -19,6 +19,7 @@ import re
 from typing import Any, Dict, List, Optional, Union
 
 from agents.base import BaseAgent
+from agents.common import build_subagent_context
 from tools.agents.context import AgentContext
 from tools.agents.research import ResearchAgent as SubAgentResearchWorker
 from tools.agents.result import AgentResult
@@ -81,8 +82,8 @@ class ResearchAgent(BaseAgent):
             custom_worker = get_agent_registry().get("research")
             if custom_worker is not None and isinstance(custom_worker, SubAgentResearchWorker):
                 return custom_worker
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"ResearchAgent: не удалось получить worker из реестра: {e}")
         return SubAgentResearchWorker(output_dir=self.output_dir)
 
     def can_handle(self, task: str) -> float:
@@ -194,34 +195,7 @@ class ResearchAgent(BaseAgent):
                 pass
 
         # 5. Подготовка контекста для worker
-        merged_meta: Dict[str, Any] = {}
-        if isinstance(context, dict):
-            merged_meta.update(context)
-        elif hasattr(context, "metadata") and isinstance(context.metadata, dict):
-            merged_meta.update(context.metadata)
-        elif hasattr(context, "to_dict") and callable(context.to_dict):
-            try:
-                merged_meta.update(context.to_dict().get("metadata", {}))
-            except Exception:
-                pass
-        merged_meta.update(kwargs)
-
-        files: List[str] = []
-        if "files" in kwargs and isinstance(kwargs["files"], list):
-            files = [str(f) for f in kwargs["files"]]
-        elif context and hasattr(context, "get") and isinstance(context.get("files"), list):
-            files = [str(f) for f in context.get("files")]
-        elif hasattr(context, "files") and isinstance(context.files, list):
-            files = [str(f) for f in context.files]
-
-        progress_cb = getattr(context, "progress_callback", None)
-
-        agent_ctx = AgentContext(
-            task=task_str,
-            metadata=merged_meta,
-            files=files,
-            progress_callback=progress_cb
-        )
+        agent_ctx = build_subagent_context(task_str, context=context, **kwargs)
 
         # Этап 2 прогресса: Анализ результатов и поиск информации
         if context and hasattr(context, "report_progress") and callable(context.report_progress):

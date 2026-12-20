@@ -4,22 +4,27 @@
 
 import tkinter as tk
 from tkinter import messagebox
-from typing import Any
+from typing import Any, Dict, Optional
 
+from ui.pagination import PagedListController, PaginationBar
 from ui.views.base import BaseView, _bind_hover
 
 
 class RemindersView(BaseView):
     """
     Экран управления напоминаниями (Reminders).
-    Обеспечивает создание, просмотр, проверку наступивших и удаление напоминаний.
+    Обеспечивает создание, поиск/фильтрацию, пагинацию, просмотр,
+    проверку наступивших и удаление напоминаний.
     """
 
     def __init__(self, master: tk.Widget, shell: Any = None, **kwargs):
         super().__init__(master, shell=shell, **kwargs)
-        self.entry_rem_text: tk.Entry = None
-        self.entry_rem_time: tk.Entry = None
-        self.rems_list_frame: tk.Frame = None
+        self.entry_rem_search: Optional[tk.Entry] = None
+        self.entry_rem_text: Optional[tk.Entry] = None
+        self.entry_rem_time: Optional[tk.Entry] = None
+        self.rems_list_frame: Optional[tk.Frame] = None
+        self.pagination_bar: Optional[PaginationBar] = None
+        self.paged_controller: Optional[PagedListController] = None
         self.render()
 
     def render(self) -> None:
@@ -50,8 +55,33 @@ class RemindersView(BaseView):
             cursor="hand2",
             command=self.ui_check_reminders
         )
-        btn_check.pack(side="right")
+        btn_check.pack(side="right", padx=(8, 0))
         _bind_hover(btn_check, self.ACCENT_PURPLE, "#b78bf9")
+
+        # Поиск напоминаний
+        search_box = tk.Frame(header_row, bg=self.BG_MAIN)
+        search_box.pack(side="right")
+
+        tk.Label(
+            search_box,
+            text="Поиск:",
+            font=self.FONT_BODY,
+            fg=self.FG_MUTED,
+            bg=self.BG_MAIN
+        ).pack(side="left", padx=4)
+
+        self.entry_rem_search = tk.Entry(
+            search_box,
+            font=(self.UI_FAMILY, 10),
+            bg=self.BG_CARD,
+            fg=self.FG_WHITE,
+            width=20,
+            bd=1,
+            relief="solid"
+        )
+        self.entry_rem_search.pack(side="left", padx=4)
+        self.entry_rem_search.bind("<KeyRelease>", lambda e: self._on_search_changed())
+        self.attach_entry_context_menu(self.entry_rem_search)
 
         # Форма добавления
         add_box = tk.Frame(self, bg=self.BG_CARD, bd=1, relief="solid")
@@ -111,11 +141,119 @@ class RemindersView(BaseView):
         btn_add.pack(side="left", padx=12)
         _bind_hover(btn_add, self.ACCENT_PURPLE, "#b78bf9")
 
-        # Контейнер списка
+        # Контейнер списка + панель пагинации
         self.rems_list_frame = tk.Frame(self, bg=self.BG_CARD, bd=1, relief="solid")
         self.rems_list_frame.pack(fill="both", expand=True)
 
+        self.pagination_bar = PaginationBar(self, bg=self.BG_MAIN)
+        self.pagination_bar.pack(fill="x", pady=(8, 0))
+
+        self.paged_controller = PagedListController[Dict[str, Any]](
+            content_frame=self.rems_list_frame,
+            pagination_bar=self.pagination_bar,
+            render_item=self._render_reminder_item,
+            filter_fn=self._filter_reminder,
+            page_size=8,
+            empty_text="Напоминаний нет.",
+            no_results_text="Напоминания не найдены.",
+            empty_bg=self.BG_CARD,
+            empty_fg=self.FG_MUTED,
+        )
+
         self.refresh()
+
+    def _filter_reminder(self, reminder: Dict[str, Any], query: str) -> bool:
+        """Предикат фильтрации напоминаний по тексту, времени или номеру."""
+        q = query.strip().lower()
+        if not q:
+            return True
+        clean_q = q.lstrip("#")
+        text = str(reminder.get("text", "")).lower()
+        remind_at = str(reminder.get("remind_at", "")).lower()
+        rem_id = str(reminder.get("id", ""))
+        return (
+            q in text
+            or q in remind_at
+            or clean_q == rem_id
+            or f"#{rem_id}" == q
+        )
+
+    def _on_search_changed(self) -> None:
+        """Обработка ввода в строку поиска напоминаний."""
+        if not self.paged_controller:
+            return
+        query = self.entry_rem_search.get().strip() if self.entry_rem_search else ""
+        self.paged_controller.set_filter(query)
+
+    def _render_reminder_item(self, parent: tk.Widget, r: Dict[str, Any]) -> None:
+        """Отрисовка одной строки напоминания."""
+        from tools.datetime_utils import format_repeat_rule
+
+        row = tk.Frame(parent, bg="#13171f", bd=1, relief="solid")
+        row.pack(fill="x", padx=16, pady=4)
+
+        icon = "🔔" if not r.get("triggered") else "✔"
+        tk.Label(
+            row,
+            text=icon,
+            font=(self.UI_FAMILY, 11),
+            fg=self.ACCENT_PURPLE,
+            bg="#13171f"
+        ).pack(side="left", padx=12, pady=8)
+
+        lbl_rem = tk.Label(
+            row,
+            text=f"#{r['id']} {r['text']}",
+            font=(self.UI_FAMILY, 10),
+            fg=self.FG_WHITE,
+            bg="#13171f"
+        )
+        lbl_rem.pack(side="left", padx=4)
+        self.attach_widget_copy_menu(row, lambda text=r["text"]: text, label="Копировать напоминание")
+        self.attach_widget_copy_menu(lbl_rem, lambda text=r["text"]: text, label="Копировать напоминание")
+
+        repeat_val = r.get("repeat")
+        if repeat_val:
+            rep_text = format_repeat_rule(repeat_val)
+            tk.Label(
+                row,
+                text=f"🔁 {rep_text}",
+                font=(self.UI_FAMILY, 9, "italic"),
+                fg="#a78bfa",
+                bg="#13171f"
+            ).pack(side="left", padx=8)
+
+        btn_del = tk.Button(
+            row,
+            text="✕",
+            font=(self.UI_FAMILY, 9),
+            fg=self.ACCENT_RED,
+            bg="#13171f",
+            bd=0,
+            cursor="hand2",
+            command=lambda rid=r["id"]: self.ui_delete_reminder(rid)
+        )
+        btn_del.pack(side="right", padx=8)
+
+        btn_done = tk.Button(
+            row,
+            text="✓",
+            font=(self.UI_FAMILY, 9, "bold"),
+            fg=self.ACCENT_GREEN,
+            bg="#13171f",
+            bd=0,
+            cursor="hand2",
+            command=lambda rid=r["id"]: self.ui_complete_reminder(rid)
+        )
+        btn_done.pack(side="right", padx=4)
+
+        tk.Label(
+            row,
+            text=f"Время: {r['remind_at']}",
+            font=(self.MONO_FAMILY, 9),
+            fg=self.ACCENT_CYAN,
+            bg="#13171f"
+        ).pack(side="right", padx=12)
 
     def ui_create_reminder(self) -> None:
         """Создание нового напоминания."""
@@ -124,7 +262,10 @@ class RemindersView(BaseView):
         txt = self.entry_rem_text.get().strip()
         tm = self.entry_rem_time.get().strip()
         if txt and tm and self.household:
-            self.household.create_reminder(txt, tm)
+            res = self.household.create_reminder(txt, tm)
+            if isinstance(res, dict) and res.get("success") is False:
+                messagebox.showwarning("Напоминание", res.get("error", "Не удалось создать напоминание."))
+                return
             self.entry_rem_text.delete(0, tk.END)
             self.entry_rem_time.delete(0, tk.END)
             self.refresh()
@@ -141,10 +282,9 @@ class RemindersView(BaseView):
         if not self.rems_list_frame or not self.rems_list_frame.winfo_exists():
             return
 
-        for w in self.rems_list_frame.winfo_children():
-            w.destroy()
-
         if not self.household:
+            for w in self.rems_list_frame.winfo_children():
+                w.destroy()
             tk.Label(
                 self.rems_list_frame,
                 text="Сервис напоминаний недоступен.",
@@ -152,87 +292,15 @@ class RemindersView(BaseView):
                 fg=self.FG_MUTED,
                 bg=self.BG_CARD
             ).pack(pady=40)
+            if self.pagination_bar and self.paged_controller:
+                self.pagination_bar.update_state(self.paged_controller.model)
             return
 
         rems = self.household.list_reminders(include_triggered=True)["reminders"]
-        if not rems:
-            tk.Label(
-                self.rems_list_frame,
-                text="Напоминаний нет.",
-                font=(self.UI_FAMILY, 11),
-                fg=self.FG_MUTED,
-                bg=self.BG_CARD
-            ).pack(pady=40)
-            return
-
-        from tools.datetime_utils import format_repeat_rule
-
-        for r in reversed(rems):
-            row = tk.Frame(self.rems_list_frame, bg="#13171f", bd=1, relief="solid")
-            row.pack(fill="x", padx=16, pady=4)
-
-            icon = "🔔" if not r.get("triggered") else "✔"
-            tk.Label(
-                row,
-                text=icon,
-                font=(self.UI_FAMILY, 11),
-                fg=self.ACCENT_PURPLE,
-                bg="#13171f"
-            ).pack(side="left", padx=12, pady=8)
-
-            lbl_rem = tk.Label(
-                row,
-                text=f"#{r['id']} {r['text']}",
-                font=(self.UI_FAMILY, 10),
-                fg=self.FG_WHITE,
-                bg="#13171f"
-            )
-            lbl_rem.pack(side="left", padx=4)
-            self.attach_widget_copy_menu(row, lambda text=r["text"]: text, label="Копировать напоминание")
-            self.attach_widget_copy_menu(lbl_rem, lambda text=r["text"]: text, label="Копировать напоминание")
-
-            repeat_val = r.get("repeat")
-            if repeat_val:
-                rep_text = format_repeat_rule(repeat_val)
-                tk.Label(
-                    row,
-                    text=f"🔁 {rep_text}",
-                    font=(self.UI_FAMILY, 9, "italic"),
-                    fg="#a78bfa",
-                    bg="#13171f"
-                ).pack(side="left", padx=8)
-
-            btn_del = tk.Button(
-                row,
-                text="✕",
-                font=(self.UI_FAMILY, 9),
-                fg=self.ACCENT_RED,
-                bg="#13171f",
-                bd=0,
-                cursor="hand2",
-                command=lambda rid=r["id"]: self.ui_delete_reminder(rid)
-            )
-            btn_del.pack(side="right", padx=8)
-
-            btn_done = tk.Button(
-                row,
-                text="✓",
-                font=(self.UI_FAMILY, 9, "bold"),
-                fg=self.ACCENT_GREEN,
-                bg="#13171f",
-                bd=0,
-                cursor="hand2",
-                command=lambda rid=r["id"]: self.ui_complete_reminder(rid)
-            )
-            btn_done.pack(side="right", padx=4)
-
-            tk.Label(
-                row,
-                text=f"Время: {r['remind_at']}",
-                font=(self.MONO_FAMILY, 9),
-                fg=self.ACCENT_CYAN,
-                bg="#13171f"
-            ).pack(side="right", padx=12)
+        query = self.entry_rem_search.get().strip() if self.entry_rem_search else ""
+        if self.paged_controller:
+            self.paged_controller.model.set_filter(query)
+            self.paged_controller.set_items(list(reversed(rems)))
 
     def ui_complete_reminder(self, reminder_id: Any) -> None:
         """Отметка выполнения напоминания."""

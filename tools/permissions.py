@@ -11,6 +11,8 @@
 - Защиту от дублирования логики разрешений в каждом отдельном инструменте.
 """
 
+from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass, field
 from enum import Enum
 import os
@@ -86,6 +88,7 @@ class PermissionAssessment:
     reason: str = ""
     details: str = ""
     is_destructive: bool = False
+    screen_only: bool = False
     params: Dict[str, Any] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -99,9 +102,23 @@ class PermissionAssessment:
             "reason": self.reason,
             "details": self.details,
             "is_destructive": self.is_destructive,
+            "screen_only": self.screen_only,
             "params": self.params,
             "metadata": self.metadata,
         }
+
+
+_voice_mode_var: contextvars.ContextVar[bool] = contextvars.ContextVar("akakiy_voice_mode", default=False)
+
+
+@contextmanager
+def bind_voice_input_context(active: bool = True):
+    """Помечает текущий контекст выполнения как голосовой ввод (для защиты screen_only)."""
+    token = _voice_mode_var.set(bool(active))
+    try:
+        yield
+    finally:
+        _voice_mode_var.reset(token)
 
 
 class PermissionManager:
@@ -121,7 +138,7 @@ class PermissionManager:
         re.compile(r"\bstop-computer\b", re.IGNORECASE),
     ]
 
-    # Шаблоны безопасных проверочных команд
+    # Шаблоны безопасных проверочных команд (строго без разделителей и перенаправлений оболочки)
     SAFE_COMMAND_PATTERNS = [
         re.compile(r"^\s*git\s+(status|diff|log|branch|show)\b", re.IGNORECASE),
         re.compile(r"^\s*(dir|ls|Get-ChildItem)\b", re.IGNORECASE),
@@ -129,6 +146,9 @@ class PermissionManager:
         re.compile(r"^\s*(\.\\)?\.venv\\Scripts\\python(\.exe)?\s+-m\s+(py_compile|unittest)\b", re.IGNORECASE),
         re.compile(r"^\s*python(\.exe)?\s+-m\s+(py_compile|unittest)\b", re.IGNORECASE),
     ]
+
+    # Операторы составных команд/перенаправлений, исключающие классификацию команды как SAFE
+    UNSAFE_SHELL_OPERATORS_RE = re.compile(r"[;&|`><\r\n]|\$\(")
 
     # Защищенные системные файлы и папки
     PROTECTED_FILE_PATTERNS = [
@@ -148,10 +168,18 @@ class PermissionManager:
         self.project_path = Path(project_path).resolve() if project_path else PROJECT_PATH.resolve()
         self._confirmation_handler = confirmation_handler
         self._lock = threading.RLock()
+        self.cloud_llm_active: bool = False
+        self.cloud_allow_files: bool = False
 
     # =========================================================================
     # Настройка политики и обработчиков
     # =========================================================================
+
+    def set_cloud_privacy(self, active: bool, allow_files: bool = False) -> None:
+        """Обновляет флаг приватности при работе через внешний облачный LLM-шлюз."""
+        with self._lock:
+            self.cloud_llm_active = bool(active)
+            self.cloud_allow_files = bool(allow_files)
 
     def set_policy(self, policy: SecurityPolicy) -> None:
         with self._lock:
@@ -194,6 +222,24 @@ class PermissionManager:
                     params=params
                 )
 
+        # 1.5 Защита приватности при активном облачном LLM-шлюзе
+        with self._lock:
+            _cloud_active = self.cloud_llm_active
+            _cloud_allow_files = self.cloud_allow_files
+        if _cloud_active and not _cloud_allow_files and t_name in (
+            "read_file", "search_files", "analyze_file", "read_clipboard", "take_screenshot", "inspect_image"
+        ):
+            return PermissionAssessment(
+                action_type="tool",
+                name=t_name,
+                risk_level=RiskLevel.HIGH,
+                requires_confirmation=True,
+                allowed=True,
+                reason="Активен внешний облачный LLM-шлюз; отправка локальных данных требует явного подтверждения.",
+                details=f"Инструмент '{t_name}' может передать локальные данные в облачный LLM.\n{self._format_generic_tool_details(t_name, params)}",
+                params=params,
+            )
+
         # 2. Оценка по типам инструментов
         if t_name == "run_command":
             return self._assess_run_command(params)
@@ -220,7 +266,8 @@ class PermissionManager:
             "list_files", "find_file", "read_file", "search_files", "analyze_file",
             "validate_project", "git_status", "git_diff", "git_log",
             "recall_memory", "list_tasks", "list_reminders", "list_notes",
-            "show_list", "check_due_reminders", "daily_briefing", "get_active_image", "inspect_image"
+            "show_list", "daily_briefing", "get_active_image", "inspect_image",
+            "calculate_math", "convert_units", "list_windows", "system_status", "show_expenses"
         ):
             # Read-only инструменты
             return PermissionAssessment(
@@ -234,10 +281,56 @@ class PermissionManager:
                 params=params
             )
 
+        elif t_name == "power_control":
+            act = str(params.get("action") or "").strip().lower()
+            if act == "cancel":
+                return PermissionAssessment(
+                    action_type="tool", name=t_name, risk_level=RiskLevel.LOW,
+                    requires_confirmation=(self.policy == SecurityPolicy.STRICT),
+                    allowed=True, reason="Отмена запланированного выключения ПК.",
+                    details="Отмена таймера выключения/перезагрузки.", params=params,
+                )
+            if act == "lock":
+                return PermissionAssessment(
+                    action_type="tool", name=t_name, risk_level=RiskLevel.MEDIUM,
+                    requires_confirmation=self._requires_confirmation_for_risk(RiskLevel.MEDIUM),
+                    allowed=True, reason="Блокировка экрана Windows.",
+                    details="Действие: Блокировка рабочей станции.", params=params,
+                )
+            return PermissionAssessment(
+                action_type="tool", name=t_name, risk_level=RiskLevel.CRITICAL,
+                requires_confirmation=True,
+                allowed=(self.policy != SecurityPolicy.READ_ONLY),
+                is_destructive=True,
+                screen_only=True,
+                reason=f"Критическая операция питания ПК ({act or 'power'}).",
+                details=f"Действие питания Windows: {act}. Несохранённые данные могут быть потеряны!",
+                params=params,
+            )
+
+        elif t_name in ("close_program", "type_text", "start_voice_recording"):
+            req_confirm = self._requires_confirmation_for_risk(RiskLevel.HIGH)
+            return PermissionAssessment(
+                action_type="tool",
+                name=t_name,
+                risk_level=RiskLevel.HIGH,
+                requires_confirmation=req_confirm,
+                allowed=True,
+                is_destructive=(t_name == "close_program"),
+                screen_only=(t_name in ("type_text", "start_voice_recording")),
+                reason=f"Системная операция над окнами/приложением/записью: {t_name}.",
+                details=self._format_generic_tool_details(t_name, params),
+                params=params
+            )
+
         elif t_name in (
             "create_task", "create_reminder", "complete_task", "complete_reminder",
-            "create_note", "create_list", "add_list_item", "complete_list_item", "remember",
-            "generate_image", "edit_image", "select_image"
+            "check_due_reminders", "create_note", "create_list", "add_list_item",
+            "complete_list_item", "remember", "generate_image", "edit_image", "select_image",
+            "create_collage", "plot_functions", "create_calendar_event",
+            "open_program", "control_window", "show_desktop", "copy_text",
+            "set_volume", "control_media", "set_windows_theme", "open_windows_settings",
+            "add_expense", "stop_voice_recording"
         ):
             # Безопасные локальные добавления/отметки
             req_confirm = (self.policy == SecurityPolicy.STRICT)
@@ -323,8 +416,8 @@ class PermissionManager:
                 metadata={"task": task_str, "files": files}
             )
 
-        # 4. Презентации, изображения и документы (генерация новых артефактов)
-        elif name in ("presentation", "document", "image"):
+        # 4. Презентации, изображения, документы, таблицы и веб-артефакты (генерация новых артефактов)
+        elif name in ("presentation", "document", "image", "web_artifact", "spreadsheet"):
             req_confirm = (self.policy == SecurityPolicy.STRICT)
             return PermissionAssessment(
                 action_type="subagent",
@@ -336,6 +429,23 @@ class PermissionManager:
                 details=f"Субагент: {name}\nЗадача: {task_str or 'Создание артефакта'}",
                 params=meta,
                 metadata={"task": task_str, "files": files}
+            )
+
+        elif name == "video":
+            v_act = str(meta.get("action") or "slideshow").strip().lower()
+            is_rec = (v_act == "record_screen")
+            v_risk = RiskLevel.HIGH if is_rec else RiskLevel.MEDIUM
+            return PermissionAssessment(
+                action_type="subagent",
+                name=name,
+                risk_level=v_risk,
+                requires_confirmation=self._requires_confirmation_for_risk(v_risk),
+                allowed=True,
+                screen_only=is_rec,
+                reason=f"Видео-операция субагента VideoAgent ({v_act}).",
+                details=f"Субагент: video\nДействие: {v_act}",
+                params=meta,
+                metadata={"task": task_str, "files": files},
             )
 
         # 5. Произвольный субагент
@@ -409,6 +519,10 @@ class PermissionManager:
         if not assessment.requires_confirmation:
             return True, "Автоматически разрешено политикой безопасности.", assessment
 
+        # 2.1 Защита screen_only при голосовом вводе без экранного GUI-обработчика
+        if assessment.screen_only and _voice_mode_var.get() and self._confirmation_handler is None:
+            return False, "Для безопасности подтвердите это действие с экрана или текстом, а не голосом.", assessment
+
         # 3. Вызов обработчика подтверждения
         approved = self.request_confirmation(assessment)
         if approved:
@@ -446,8 +560,8 @@ class PermissionManager:
         import sys
         if not getattr(sys.stdin, "isatty", lambda: False)():
             # В неинтерактивном headless-режиме без установленного обработчика
-            # одобряем некритические действия для сохранения обратной совместимости API
-            return assessment.risk_level != RiskLevel.CRITICAL
+            # запрещаем автоодобрение HIGH/CRITICAL операций, сохраняя обратную совместимость для LOW/MEDIUM
+            return assessment.risk_level not in (RiskLevel.HIGH, RiskLevel.CRITICAL)
 
         print("\n--- ТРЕБУЕТСЯ ПОДТВЕРЖДЕНИЕ БЕЗОПАСНОСТИ ---")
         badge = assessment.risk_level.value.upper()
@@ -491,20 +605,21 @@ class PermissionManager:
                     params=params
                 )
 
-        # 2. Проверка на безопасные команды чтения/статуса
-        for pattern in self.SAFE_COMMAND_PATTERNS:
-            if pattern.search(command):
-                req_confirm = (self.policy == SecurityPolicy.STRICT)
-                return PermissionAssessment(
-                    action_type="command",
-                    name="run_command",
-                    risk_level=RiskLevel.SAFE,
-                    requires_confirmation=req_confirm,
-                    allowed=True,
-                    reason="Безопасная информационная команда PowerShell.",
-                    details=f"Действие: Выполнение проверочной команды\nКоманда: {command}\nУровень риска: [SAFE]",
-                    params=params
-                )
+        # 2. Проверка на безопасные команды чтения/статуса (только одиночные команды без операторов цепочек)
+        if not self.UNSAFE_SHELL_OPERATORS_RE.search(command):
+            for pattern in self.SAFE_COMMAND_PATTERNS:
+                if pattern.search(command):
+                    req_confirm = (self.policy == SecurityPolicy.STRICT)
+                    return PermissionAssessment(
+                        action_type="command",
+                        name="run_command",
+                        risk_level=RiskLevel.SAFE,
+                        requires_confirmation=req_confirm,
+                        allowed=True,
+                        reason="Безопасная информационная команда PowerShell.",
+                        details=f"Действие: Выполнение проверочной команды\nКоманда: {command}\nУровень риска: [SAFE]",
+                        params=params
+                    )
 
         # 3. Стандартная команда PowerShell
         req_confirm = self._requires_confirmation_for_risk(RiskLevel.HIGH)
@@ -715,9 +830,22 @@ class PermissionManager:
         task_lower = task.lower()
 
         # Разрешение действия
-        if not action:
+        if not action or action in ("file", "files"):
             if any(w in task_lower for w in ["создай", "запиши", "сформируй", "create", "write"]):
-                action = "create"
+                if any(w in task_lower for w in ["архив", "zip"]):
+                    action = "archive"
+                else:
+                    action = "create"
+            elif any(w in task_lower for w in ["упакуй", "заархивируй", "архивируй", "zip"]):
+                action = "archive"
+            elif any(w in task_lower for w in ["распакуй", "извлеки", "unzip", "extract"]):
+                action = "extract"
+            elif any(w in task_lower for w in ["отмени сортировк", "верни файлы"]):
+                action = "undo_sort"
+            elif any(w in task_lower for w in ["отсортируй", "разложи", "упорядочи", "sort"]):
+                action = "sort"
+            elif any(w in task_lower for w in ["дубликат", "одинаковые файлы", "duplicates"]):
+                action = "duplicates"
             elif any(w in task_lower for w in ["перемести", "переименуй", "move", "rename"]):
                 action = "move"
             elif any(w in task_lower for w in ["скопируй", "копируй", "copy"]):
@@ -740,7 +868,7 @@ class PermissionManager:
                 params=meta
             )
 
-        if action in ("search", "find", "read", "metadata", "stat"):
+        if action in ("search", "find", "read", "metadata", "stat", "duplicates", "dedup"):
             return PermissionAssessment(
                 action_type="subagent",
                 name="file",
@@ -752,10 +880,27 @@ class PermissionManager:
                 params=meta
             )
 
-        # Модифицирующие операции (create, copy, move)
+        # Модифицирующие операции (create, copy, move, archive, extract, sort, undo_sort)
         target = meta.get("filename") or meta.get("destination") or meta.get("target")
         if not target and context_files:
             target = context_files[0]
+
+        candidates = [target, meta.get("source"), meta.get("destination"), meta.get("file"), meta.get("path")]
+        raw_sources = meta.get("sources")
+        if isinstance(raw_sources, (list, tuple)):
+            candidates.extend(raw_sources)
+        for candidate in candidates:
+            if candidate and self._is_protected_file(str(candidate)):
+                return PermissionAssessment(
+                    action_type="subagent",
+                    name="file",
+                    risk_level=RiskLevel.CRITICAL,
+                    requires_confirmation=False,
+                    allowed=False,
+                    reason="Операция с защищённым системным файлом через FileAgent запрещена.",
+                    details=f"Заблокирована попытка изменения защищённого файла: {candidate}",
+                    params=meta
+                )
 
         is_overwrite = False
         if target:
@@ -763,9 +908,9 @@ class PermissionManager:
             if res_path and res_path.exists():
                 is_overwrite = True
 
-        if action == "move":
+        if action in ("move", "extract", "unzip", "sort", "undo_sort", "undo_sorting"):
             risk = RiskLevel.HIGH
-            reason = "Перемещение/переименование файла (исходный файл будет перемещён)."
+            reason = f"Операция '{action}' модифицирует структуру файлов/директорий."
         elif is_overwrite:
             risk = RiskLevel.HIGH
             reason = "Перезапись существующего файла через FileAgent."
@@ -816,8 +961,41 @@ class PermissionManager:
                 params=meta
             )
 
-        # Применение правок кода — MEDIUM
-        target_files = meta.get("target_files") or meta.get("files") or context_files
+        # Применение правок кода — MEDIUM (с проверкой защищённых файлов и test_command)
+        target_files = list(meta.get("target_files") or meta.get("files") or context_files or [])
+        for ed in (edits if isinstance(edits, list) else []):
+            if isinstance(ed, dict) and ed.get("file"):
+                target_files.append(str(ed["file"]))
+
+        for tf in target_files:
+            if tf and self._is_protected_file(str(tf)):
+                return PermissionAssessment(
+                    action_type="subagent",
+                    name="coding",
+                    risk_level=RiskLevel.CRITICAL,
+                    requires_confirmation=False,
+                    allowed=False,
+                    reason="Модификация защищённого системного файла через CodingAgent запрещена.",
+                    details=f"Заблокирована попытка изменения файла: {tf}",
+                    params=meta
+                )
+
+        test_cmd = meta.get("test_command")
+        if test_cmd:
+            cmd_assessment = self._assess_run_command({"command": str(test_cmd)})
+            if not cmd_assessment.allowed or cmd_assessment.risk_level in (RiskLevel.HIGH, RiskLevel.CRITICAL):
+                return PermissionAssessment(
+                    action_type="subagent",
+                    name="coding",
+                    risk_level=cmd_assessment.risk_level,
+                    requires_confirmation=cmd_assessment.requires_confirmation,
+                    allowed=cmd_assessment.allowed,
+                    is_destructive=cmd_assessment.is_destructive,
+                    reason=f"CodingAgent с выполнением команды проверки: {cmd_assessment.reason}",
+                    details=cmd_assessment.details,
+                    params=meta
+                )
+
         target_str = ", ".join(target_files) if target_files else "указанные в задаче файлы"
 
         req_confirm = self._requires_confirmation_for_risk(RiskLevel.MEDIUM)
@@ -876,7 +1054,8 @@ class PermissionManager:
             "list_files", "find_file", "read_file", "search_files", "analyze_file",
             "validate_project", "git_status", "git_diff", "git_log",
             "recall_memory", "list_tasks", "list_reminders", "list_notes",
-            "show_list", "check_due_reminders", "daily_briefing", "get_active_image", "inspect_image"
+            "show_list", "daily_briefing", "get_active_image", "inspect_image",
+            "calculate_math", "convert_units", "list_windows", "system_status", "show_expenses"
         }
 
     def _format_generic_tool_details(self, tool_name: str, params: Dict[str, Any]) -> str:

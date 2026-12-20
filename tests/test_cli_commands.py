@@ -188,6 +188,23 @@ class TestCLICommandHandler(unittest.TestCase):
 class TestMainREPLIntegration(unittest.TestCase):
     """Интеграционные тесты интерактивного REPL цикла в main.py."""
 
+    def setUp(self):
+        self._ollama_patcher = patch("main.get_ollama_manager")
+        self._comfy_patcher = patch("main.get_comfyui_manager")
+        mock_get_ollama = self._ollama_patcher.start()
+        mock_get_comfy = self._comfy_patcher.start()
+
+        mock_ollama = MagicMock()
+        mock_ollama.start_or_connect.return_value = (True, "Ollama mocked")
+        mock_get_ollama.return_value = mock_ollama
+
+        mock_comfy = MagicMock()
+        mock_get_comfy.return_value = mock_comfy
+
+    def tearDown(self):
+        self._comfy_patcher.stop()
+        self._ollama_patcher.stop()
+
     @patch("main.Agent")
     @patch("main.input")
     def test_main_exit_aliases(self, mock_input, mock_agent_cls):

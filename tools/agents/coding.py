@@ -26,7 +26,6 @@ from tools.files import (
     resolve_safe_path,
     validate_python_file,
 )
-from tools.terminal import run_command
 
 
 class CodingAgent(SubAgent):
@@ -261,6 +260,11 @@ class CodingAgent(SubAgent):
             fname = e["file"]
             norm_fname = self._normalize_path_str(fname)
 
+            from tools.permissions import get_permission_manager
+            if get_permission_manager()._is_protected_file(fname):
+                err_msg = f"Безопасность: изменение защищённого файла '{fname}' запрещено."
+                return False, modified_files, edit_results, err_msg
+
             # Проверка белого списка файлов
             if allowed_files and norm_fname not in allowed_files:
                 err_msg = (
@@ -315,7 +319,7 @@ class CodingAgent(SubAgent):
 
         # 1. Проверка синтаксиса изменённых файлов
         for mf in modified_files:
-            fpath, err = resolve_safe_path(mf)
+            fpath, err = resolve_safe_path(mf, base_path=self.project_path)
             if not err and fpath.exists() and fpath.suffix.lower() == ".py":
                 v_res = validate_python_file(fpath)
                 if not v_res.get("success"):
@@ -328,17 +332,19 @@ class CodingAgent(SubAgent):
         if not verification_report["syntax_ok"]:
             return False, verification_report
 
-        # 2. Опциональный точечный запуск тестов
+        # 2. Опциональный точечный запуск тестов через единый диспетчер безопасности
         if test_command:
-            cmd_res = run_command(test_command)
-            verification_report["tests_ok"] = cmd_res.get("success", False)
+            from tools.dispatcher import dispatch
+            dispatch_res = dispatch("run_command", command=test_command)
+            cmd_res = dispatch_res.get("result") if (dispatch_res.get("success") and isinstance(dispatch_res.get("result"), dict)) else dispatch_res
+            verification_report["tests_ok"] = bool(dispatch_res.get("success", False))
             verification_report["test_output"] = {
                 "command": test_command,
-                "return_code": cmd_res.get("return_code"),
+                "return_code": cmd_res.get("return_code", -1),
                 "stdout": cmd_res.get("stdout", "")[:500],
-                "stderr": cmd_res.get("stderr", "")[:500]
+                "stderr": (cmd_res.get("stderr") or cmd_res.get("error") or "")[:500]
             }
-            if not cmd_res.get("success"):
+            if not verification_report["tests_ok"]:
                 return False, verification_report
 
         return True, verification_report

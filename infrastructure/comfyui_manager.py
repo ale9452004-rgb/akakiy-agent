@@ -361,8 +361,8 @@ class ComfyUIManager:
                             try:
                                 proc.kill()
                                 proc.wait(timeout=1.0)
-                            except Exception:
-                                pass
+                            except Exception as e:
+                                logger.debug(f"ComfyUIManager: ошибка при принудительном завершении процесса: {e}")
                 except Exception as e:
                     logger.warning(f"Ошибка при завершении процесса ComfyUI Worker: {e}")
                 finally:

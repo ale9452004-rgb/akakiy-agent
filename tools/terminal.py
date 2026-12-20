@@ -5,15 +5,8 @@ from config import PROJECT_PATH
 
 
 FORBIDDEN_GIT_PATTERNS = [
-    r"\bgit\s+add\b",
-    r"\bgit\s+commit\b",
-    r"\bgit\s+push\b",
-    r"\bgit\s+reset\b",
-    r"\bgit\s+restore\b",
-    r"\bgit\s+checkout\b",
-    r"\bgit\s+branch\s+-[dD]",
-    r"\bgit\s+rebase\b",
-    r"\bgit\s+merge\b",
+    r"(?:['\"]?git(?:\.exe)?['\"]?)\s+(?:add|commit|push|reset|restore|checkout|rebase|merge|clean|cherry-pick)\b",
+    r"(?:['\"]?git(?:\.exe)?['\"]?)\s+branch\s+-[dD]",
 ]
 
 
@@ -29,17 +22,22 @@ def run_command(command):
             }
 
     try:
+        utf8_command = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+            + command
+        )
         result = subprocess.run(
             [
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                command
+                utf8_command
             ],
             cwd=PROJECT_PATH,
             capture_output=True,
             text=True,
-            encoding="cp866",
+            encoding="utf-8",
             errors="replace",
             timeout=120
         )

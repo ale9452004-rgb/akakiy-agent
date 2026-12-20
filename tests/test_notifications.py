@@ -294,19 +294,28 @@ class TestAkakiyGUIWithNotifications(unittest.TestCase):
         self.mock_memory = MagicMock()
         self.mock_voice = MagicMock()
         self.mock_voice.is_running = False
+        self.mock_comfyui_mgr = MagicMock()
+
+        self._hotkey_patcher = patch("gui.GlobalHotKeyManager")
+        self._hotkey_patcher.start()
 
         self.gui = AkakiyGUI(
             self.root,
             agent=self.mock_agent,
             household=self.household,
             memory=self.mock_memory,
-            voice=self.mock_voice
+            voice=self.mock_voice,
+            comfyui_mgr=self.mock_comfyui_mgr
         )
         self.root.update_idletasks()
 
     def tearDown(self):
         try:
             self.gui.destroy()
+        except Exception:
+            pass
+        try:
+            self._hotkey_patcher.stop()
         except Exception:
             pass
         try:

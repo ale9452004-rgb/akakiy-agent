@@ -371,35 +371,41 @@ class TestCommandRouterAgentIntegration(unittest.TestCase):
     def test_fastpath_household_crud(self):
         # 1. Задачи: создать, показать, удалить
         res_create_t = self.agent.process("создай задачу написать документацию R2")
-        self.assertEqual(res_create_t["type"], "tool")
+        self.assertEqual(res_create_t["type"], "tasks")
+        self.assertEqual(res_create_t.get("legacy_type"), "tool")
         self.assertEqual(res_create_t["tool"], "create_task")
         self.assertTrue(res_create_t["result"]["success"])
 
         res_list_t = self.agent.process("покажи задачи")
-        self.assertEqual(res_list_t["type"], "tool")
+        self.assertEqual(res_list_t["type"], "tasks")
+        self.assertEqual(res_list_t.get("legacy_type"), "tool")
         self.assertEqual(res_list_t["tool"], "list_tasks")
         self.assertTrue(res_list_t["result"]["success"])
         self.assertEqual(len(res_list_t["result"]["result"]["tasks"]), 1)
 
         res_del_t = self.agent.process("удали задачу 1")
-        self.assertEqual(res_del_t["type"], "tool")
+        self.assertEqual(res_del_t["type"], "tasks")
+        self.assertEqual(res_del_t.get("legacy_type"), "tool")
         self.assertEqual(res_del_t["tool"], "delete_task")
         self.assertTrue(res_del_t["result"]["success"])
 
         # 2. Заметки: создать, показать, удалить
         res_create_n = self.agent.process("создай заметку Рецепт: Мука 200г, Сахар 100г")
-        self.assertEqual(res_create_n["type"], "tool")
+        self.assertEqual(res_create_n["type"], "notes")
+        self.assertEqual(res_create_n.get("legacy_type"), "tool")
         self.assertEqual(res_create_n["tool"], "create_note")
         self.assertTrue(res_create_n["result"]["success"])
 
         res_list_n = self.agent.process("покажи заметки")
-        self.assertEqual(res_list_n["type"], "tool")
+        self.assertEqual(res_list_n["type"], "notes")
+        self.assertEqual(res_list_n.get("legacy_type"), "tool")
         self.assertEqual(res_list_n["tool"], "list_notes")
         self.assertTrue(res_list_n["result"]["success"])
         self.assertEqual(len(res_list_n["result"]["result"]["notes"]), 1)
 
         res_del_n = self.agent.process("удали заметку 1")
-        self.assertEqual(res_del_n["type"], "tool")
+        self.assertEqual(res_del_n["type"], "notes")
+        self.assertEqual(res_del_n.get("legacy_type"), "tool")
         self.assertEqual(res_del_n["tool"], "delete_note")
         self.assertTrue(res_del_n["result"]["success"])
 

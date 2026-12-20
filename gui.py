@@ -26,7 +26,7 @@ from tkinter import messagebox, ttk
 from typing import Any, Dict, List, Optional, Tuple
 
 # Добавляем корень проекта в sys.path
-PROJECT_ROOT = Path(r"c:\Akakiy agent")
+PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -52,6 +52,8 @@ from notifications import NotificationService, ReminderMonitor
 from infrastructure.ollama_manager import get_ollama_manager, OllamaManager
 from infrastructure.comfyui_manager import get_comfyui_manager, ComfyUIManager
 from ui.clipboard import attach_entry_context_menu
+from ui.gui_views_mixin import GuiViewsMixin
+from ui.work_results import build_work_result_entry
 
 
 from ui.views import (
@@ -68,7 +70,7 @@ from ui.views import (
 )
 
 
-class AkakiyGUI:
+class AkakiyGUI(GuiViewsMixin):
     """
     Полноэкранный Desktop Hub Акакия 2.0.
     """
@@ -171,6 +173,9 @@ class AkakiyGUI:
         self._active_agent_name: Optional[str] = None
         self._active_agent_step: Optional[str] = None
         self._is_closing = False
+        self._clock_after_id = None
+        self._poll_after_id = None
+        self._success_after_id = None
 
         # Голосовой сервис
         if voice is not None:
@@ -224,18 +229,21 @@ class AkakiyGUI:
         if self.comfyui_mgr is not None:
             self.comfyui_mgr.start_async(callback=self._on_comfyui_status)
 
-        # Обработка чистого закрытия окна
+        # Обработка чистого закрытия окна (в т.ч. при прямом root.destroy() в тестах)
         try:
             self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
-        except Exception:
-            pass
+            self.root.bind("<Destroy>", self._on_root_destroyed, add="+")
+            self.root.bind("<Control-k>", lambda _e: self.open_command_palette(), add="+")
+            self.root.bind("<Control-K>", lambda _e: self.open_command_palette(), add="+")
+        except Exception as e:
+            logger.debug(f"GUI init: не удалось привязать обработчики закрытия окна: {e}")
 
     def _on_comfyui_status(self, success: bool, msg: str):
         """Передаёт событие статуса ComfyUI Worker в очередь главного потока GUI."""
         try:
             self.queue.put(("comfyui_status", (success, msg)))
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"GUI: не удалось поместить статус ComfyUI в очередь: {e}")
 
     @property
     def current_view_name(self) -> str:
@@ -286,8 +294,8 @@ class AkakiyGUI:
             summary = " • ".join(results)
             try:
                 self.queue.put(("power_off_done", summary))
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"GUI: не удалось передать power_off_done в очередь: {e}")
 
         self._set_state("thinking")
         self._append_log("SYS", "Выгрузка моделей и освобождение VRAM...")
@@ -298,47 +306,94 @@ class AkakiyGUI:
 
         threading.Thread(target=_worker, name="PowerOffModelsThread", daemon=True).start()
 
-    def _on_window_close(self):
+    def _cancel_after_jobs(self):
+        """Безопасно отменяет запланированные Tk after-таймеры при закрытии окна."""
+        if hasattr(self, "pomodoro_widget") and self.pomodoro_widget is not None:
+            try:
+                self.pomodoro_widget.stop()
+            except Exception as e:
+                logger.debug(f"GUI shutdown: не удалось остановить pomodoro_widget: {e}")
+        self._hide_slash_menu()
+        for attr in ("_clock_after_id", "_poll_after_id", "_success_after_id"):
+            job_id = getattr(self, attr, None)
+            if job_id is not None:
+                try:
+                    self.root.after_cancel(job_id)
+                except Exception as e:
+                    logger.debug(f"GUI shutdown: не удалось отменить таймер {attr}: {e}")
+                setattr(self, attr, None)
+
+    def _on_root_destroyed(self, event=None):
+        """Очищает ресурсы при прямом разрушении Tk root."""
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        if not getattr(self, "_is_closing", False):
+            self._cleanup_on_close(destroy_root=False)
+
+    def _cleanup_on_close(self, destroy_root: bool = True):
+        if getattr(self, "_cleanup_done", False):
+            return
+        self._cleanup_done = True
         self._is_closing = True
+        self._cancel_after_jobs()
+        try:
+            set_confirmation_handler(None)
+            set_action_observer(None)
+        except Exception as e:
+            logger.debug(f"GUI shutdown: ошибка сброса обработчиков dispatcher: {e}")
+        try:
+            self.confirm_result = False
+            self.confirm_event.set()
+        except Exception:
+            pass
         try:
             if hasattr(self, "reminder_monitor") and self.reminder_monitor:
                 self.reminder_monitor.stop()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"GUI shutdown: ошибка остановки reminder_monitor: {e}")
         try:
             if hasattr(self, "hotkey_manager") and self.hotkey_manager:
                 self.hotkey_manager.stop()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"GUI shutdown: ошибка остановки hotkey_manager: {e}")
         try:
             if hasattr(self, "notification_service") and self.notification_service:
                 self.notification_service.close_all()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"GUI shutdown: ошибка закрытия notification_service: {e}")
         try:
             if hasattr(self, "neural_core") and self.neural_core:
                 self.neural_core.stop()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"GUI shutdown: ошибка остановки neural_core: {e}")
         try:
-            if hasattr(self, "voice") and self.voice and getattr(self.voice, "is_running", False):
-                self.voice.stop()
-        except Exception:
-            pass
+            if hasattr(self, "voice") and self.voice:
+                if hasattr(self.voice, "shutdown") and callable(self.voice.shutdown):
+                    self.voice.shutdown()
+                elif hasattr(self.voice, "stop_session") and callable(self.voice.stop_session):
+                    self.voice.stop_session()
+                elif hasattr(self.voice, "stop") and callable(self.voice.stop):
+                    self.voice.stop()
+        except Exception as e:
+            logger.warning(f"GUI shutdown: ошибка остановки voice service: {e}")
         try:
             if hasattr(self, "comfyui_mgr") and self.comfyui_mgr:
                 self.comfyui_mgr.cleanup()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"GUI shutdown: ошибка cleanup comfyui_mgr: {e}")
         try:
             if hasattr(self, "ollama_mgr") and self.ollama_mgr:
                 self.ollama_mgr.cleanup()
-        except Exception:
-            pass
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"GUI shutdown: ошибка cleanup ollama_mgr: {e}")
+        if destroy_root:
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+
+    def _on_window_close(self):
+        self._cleanup_on_close(destroy_root=True)
 
     # =========================================================================
     # Структура UI (Topbar, Sidebar, Workspace, Command Bar)
@@ -454,6 +509,7 @@ class AkakiyGUI:
             highlightbackground="#133b25"
         )
         self.chip_ollama.pack(side="left", padx=4)
+        self._update_llm_chip()
 
         self.chip_comfyui = tk.Label(
             chips_box,
@@ -500,6 +556,17 @@ class AkakiyGUI:
         self.btn_power.pack(side="left", padx=6)
         _bind_hover(self.btn_power, "#180b0e", "#371318", self.ACCENT_RED, "#ffffff")
 
+        # Компактный Pomodoro-таймер (Desktop Hub UX 2.5)
+        from ui.ux_extras import PomodoroWidget
+        self.pomodoro_widget = PomodoroWidget(
+            chips_box,
+            on_finish=self._on_pomodoro_finish,
+            bg="#0d131f",
+            fg=self.FG_WHITE,
+            accent=self.ACCENT_AMBER,
+        )
+        self.pomodoro_widget.pack(side="left", padx=4)
+
         # Часы
         clock_box = tk.Frame(right_box, bg=self.BG_PANEL)
         clock_box.pack(side="right")
@@ -524,6 +591,9 @@ class AkakiyGUI:
 
     def _start_clock(self):
         def update():
+            if getattr(self, "_is_closing", False):
+                self._clock_after_id = None
+                return
             now = datetime.now()
             self.lbl_time.config(text=now.strftime("%H:%M:%S"))
             # Русские дни недели
@@ -534,9 +604,9 @@ class AkakiyGUI:
             self.lbl_date.config(text=f"{d_name}, {now.day} {m_name} {now.year}")
             if not getattr(self, "_is_closing", False):
                 try:
-                    self.root.after(1000, update)
+                    self._clock_after_id = self.root.after(1000, update)
                 except Exception:
-                    pass
+                    self._clock_after_id = None
         update()
 
     # =========================================================================
@@ -667,9 +737,23 @@ class AkakiyGUI:
         )
         self.cmd_input.pack(side="left", fill="both", expand=True, pady=6)
         self.cmd_input.bind("<Return>", lambda e: self._on_send_command())
+        self.cmd_input.bind("<KeyRelease>", self._on_cmd_key_release, add="+")
+        self.cmd_input.bind("<Escape>", lambda _e: self._hide_slash_menu(), add="+")
+        self.cmd_input.bind("<Control-v>", self._on_ctrl_v_paste, add="+")
+        self.cmd_input.bind("<Control-V>", self._on_ctrl_v_paste, add="+")
+
+        self._attached_clipboard_image: Optional[str] = None
+        self.lbl_attached_img = tk.Label(
+            input_wrap,
+            text="",
+            font=self.FONT_CAPTION,
+            fg=self.ACCENT_GREEN,
+            bg="#0d131f",
+        )
+        # Показывается только когда прикреплено изображение из буфера обмена
 
         # Placeholder
-        self.cmd_placeholder = "Спросите что-нибудь или введите задачу (:help)..."
+        self.cmd_placeholder = "Спросите что-нибудь, введите '/' для команд или Ctrl+K..."
         self.cmd_input.insert(0, self.cmd_placeholder)
         self.cmd_input.config(fg=self.FG_MUTED)
 
@@ -726,66 +810,8 @@ class AkakiyGUI:
         _bind_hover(self.btn_send, self.ACCENT_CYAN, "#7dd3fc", "#070a0f", "#070a0f")
 
     # =========================================================================
-    # Навигация и переключение экранов
+    # ЭКРАН 2: ЧАТ И АССИСТЕНТ (построение ChatView вынесено в GuiViewsMixin)
     # =========================================================================
-
-    def _switch_section(self, code: str):
-        self.current_section = code
-
-        # Обновление подсветки кнопок в Sidebar
-        for c, btn in self.nav_buttons.items():
-            if c == code:
-                btn.config(bg=self.BG_ACTIVE, fg=self.ACCENT_CYAN, font=self.FONT_HEADING)
-            else:
-                btn.config(bg=self.BG_PANEL, fg=self.FG_MUTED, font=self.FONT_BODY)
-
-        # Очистка рабочего пространства
-        for child in self.workspace.winfo_children():
-            child.destroy()
-
-        # Построение выбранного экрана
-        if code == "home":
-            self._render_home_view()
-        elif code == "chat":
-            self._render_chat_view()
-        elif code == "tasks":
-            self._render_tasks_view()
-        elif code == "reminders":
-            self._render_reminders_view()
-        elif code == "notes":
-            self._render_notes_view()
-        elif code == "lists":
-            self._render_lists_view()
-        elif code == "memory":
-            self._render_memory_view()
-        elif code == "settings":
-            self._render_settings_view()
-
-    # =========================================================================
-    # ЭКРАН 1: ГЛАВНАЯ (DASHBOARD HUB)
-    # =========================================================================
-
-    def _render_home_view(self):
-        self.home_view = HomeView(self.workspace, shell=self)
-        self.home_view.pack(fill="both", expand=True)
-        if hasattr(self.home_view, "neural_core") and self.home_view.neural_core:
-            self.neural_core = self.home_view.neural_core
-
-    def _quick_complete_task(self, task_id: int):
-        if hasattr(self, "home_view") and self.home_view:
-            return self.home_view.quick_complete_task(task_id)
-        elif self.household:
-            self.household.complete_task(task_id)
-
-    # =========================================================================
-    # ЭКРАН 2: ЧАТ И АССИСТЕНТ
-    # =========================================================================
-
-    def _render_chat_view(self):
-        self.chat_view = ChatView(self.workspace, shell=self)
-        self.chat_view.pack(fill="both", expand=True)
-        self.chat_text = self.chat_view.chat_text
-        self.log_text = self.chat_view.log_text
 
     def _insert_chat_ui(self, author: str, message: str, t_str: str, artifacts: Optional[List[Any]] = None, domain_badge: Optional[str] = None):
         if hasattr(self, "chat_view") and self.chat_view:
@@ -812,8 +838,8 @@ class AkakiyGUI:
                         self.chat_text.insert(tk.END, "\n")
                         self.chat_text.window_create(tk.END, window=card)
                         self.chat_text.insert(tk.END, "\n")
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(f"GUI: ошибка рендера карточки артефакта в чате: {e}")
 
             self.chat_text.insert(tk.END, "─" * 48 + "\n", "div")
             self.chat_text.see(tk.END)
@@ -891,206 +917,6 @@ class AkakiyGUI:
             self.agent.context_mgr.clear_history()
 
     # =========================================================================
-    # ЭКРАН 3: ЗАДАЧИ (TASKS)
-    # =========================================================================
-
-    def _render_tasks_view(self):
-        self.tasks_view = TasksView(self.workspace, shell=self)
-        self.tasks_view.pack(fill="both", expand=True)
-        self.entry_task = self.tasks_view.entry_task
-        self.entry_task_search = getattr(self.tasks_view, "entry_task_search", None)
-        self.tasks_list_frame = self.tasks_view.tasks_list_frame
-
-    def _ui_create_task(self):
-        if hasattr(self, "tasks_view") and self.tasks_view:
-            return self.tasks_view.ui_create_task()
-
-    def _ui_toggle_task(self, task_id):
-        if hasattr(self, "tasks_view") and self.tasks_view:
-            return self.tasks_view.ui_toggle_task(task_id)
-
-    def _ui_delete_task(self, task_id):
-        if hasattr(self, "tasks_view") and self.tasks_view:
-            return self.tasks_view.ui_delete_task(task_id)
-
-    def _ui_clear_all_tasks(self):
-        if hasattr(self, "tasks_view") and self.tasks_view:
-            return self.tasks_view.ui_clear_all_tasks()
-        elif self.household:
-            return self.household.clear_tasks()
-
-    def _refresh_tasks_list(self):
-        if hasattr(self, "tasks_view") and self.tasks_view:
-            return self.tasks_view.refresh()
-
-    # =========================================================================
-    # ЭКРАН 4: НАПОМИНАНИЯ (REMINDERS)
-    # =========================================================================
-
-    def _render_reminders_view(self):
-        self.reminders_view = RemindersView(self.workspace, shell=self)
-        self.reminders_view.pack(fill="both", expand=True)
-        self.entry_rem_text = self.reminders_view.entry_rem_text
-        self.entry_rem_time = self.reminders_view.entry_rem_time
-        self.rems_list_frame = self.reminders_view.rems_list_frame
-
-    def _ui_create_reminder(self):
-        if hasattr(self, "reminders_view") and self.reminders_view:
-            return self.reminders_view.ui_create_reminder()
-
-    def _ui_check_reminders(self):
-        if hasattr(self, "reminders_view") and self.reminders_view:
-            return self.reminders_view.ui_check_reminders()
-
-    def _ui_delete_reminder(self, reminder_id):
-        if hasattr(self, "reminders_view") and self.reminders_view:
-            return self.reminders_view.ui_delete_reminder(reminder_id)
-
-    def _refresh_reminders_list(self):
-        if hasattr(self, "reminders_view") and self.reminders_view:
-            return self.reminders_view.refresh()
-
-    # =========================================================================
-    # ЭКРАН 5: ЗАМЕТКИ (NOTES)
-    # =========================================================================
-
-    def _render_notes_view(self):
-        self.notes_view = NotesView(self.workspace, shell=self)
-        self.notes_view.pack(fill="both", expand=True)
-        self.entry_note_search = self.notes_view.entry_note_search
-        self.entry_note_title = self.notes_view.entry_note_title
-        self.entry_note_content = self.notes_view.entry_note_content
-        self.notes_list_frame = self.notes_view.notes_list_frame
-
-    def _ui_create_note(self):
-        if hasattr(self, "notes_view") and self.notes_view:
-            return self.notes_view.ui_create_note()
-
-    def _ui_delete_note(self, note_id):
-        if hasattr(self, "notes_view") and self.notes_view:
-            return self.notes_view.ui_delete_note(note_id)
-
-    def _ui_clear_all_notes(self):
-        if hasattr(self, "notes_view") and self.notes_view:
-            return self.notes_view.ui_clear_all_notes()
-        elif self.household:
-            return self.household.clear_notes()
-
-    def _refresh_notes_list(self):
-        if hasattr(self, "notes_view") and self.notes_view:
-            return self.notes_view.refresh()
-
-    # =========================================================================
-    # ЭКРАН 6: СПИСКИ (LISTS)
-    # =========================================================================
-
-    def _render_lists_view(self):
-        self.lists_view = ListsView(self.workspace, shell=self)
-        self.lists_view.pack(fill="both", expand=True)
-        self.entry_new_list = self.lists_view.entry_new_list
-        self.list_names_box = self.lists_view.list_names_box
-        self.list_items_box = self.lists_view.list_items_box
-        self.current_selected_list = self.lists_view.current_selected_list
-
-    @property
-    def entry_item_text(self):
-        if hasattr(self, "lists_view") and self.lists_view and hasattr(self.lists_view, "entry_item_text"):
-            return self.lists_view.entry_item_text
-        return getattr(self, "_entry_item_text", None)
-
-    @entry_item_text.setter
-    def entry_item_text(self, val):
-        self._entry_item_text = val
-        if hasattr(self, "lists_view") and self.lists_view:
-            self.lists_view.entry_item_text = val
-
-    def _refresh_lists_menu(self):
-        if hasattr(self, "lists_view") and self.lists_view:
-            return self.lists_view.refresh()
-
-    def _select_list(self, name: str):
-        if hasattr(self, "lists_view") and self.lists_view:
-            res = self.lists_view.select_list(name)
-            self.current_selected_list = self.lists_view.current_selected_list
-            return res
-
-    def _render_selected_list_items(self, list_name: str):
-        if hasattr(self, "lists_view") and self.lists_view:
-            res = self.lists_view.render_selected_list_items(list_name)
-            self.current_selected_list = self.lists_view.current_selected_list
-            return res
-
-    def _ui_create_list(self):
-        if hasattr(self, "lists_view") and self.lists_view:
-            res = self.lists_view.ui_create_list()
-            self.current_selected_list = self.lists_view.current_selected_list
-            return res
-
-    def _ui_add_item(self, list_name: str):
-        if hasattr(self, "lists_view") and self.lists_view:
-            return self.lists_view.ui_add_item(list_name)
-
-    def _ui_toggle_item(self, list_name: str, item_id: int):
-        if hasattr(self, "lists_view") and self.lists_view:
-            return self.lists_view.ui_toggle_item(list_name, item_id)
-
-    def _ui_delete_item(self, list_name: str, item_id: int):
-        if hasattr(self, "lists_view") and self.lists_view:
-            return self.lists_view.ui_delete_item(list_name, item_id)
-
-    def _ui_delete_entire_list(self, list_name: str):
-        if hasattr(self, "lists_view") and self.lists_view:
-            res = self.lists_view.ui_delete_entire_list(list_name)
-            self.current_selected_list = self.lists_view.current_selected_list
-            return res
-
-    # =========================================================================
-    # ЭКРАН 7: ПАМЯТЬ (MEMORY)
-    # =========================================================================
-
-    def _render_memory_view(self):
-        self.memory_view = MemoryView(self.workspace, shell=self)
-        self.memory_view.pack(fill="both", expand=True)
-        self.entry_mem = self.memory_view.entry_mem
-        self.mem_list_frame = self.memory_view.mem_list_frame
-
-    def _ui_remember(self):
-        if hasattr(self, "memory_view") and self.memory_view:
-            return self.memory_view.ui_remember()
-
-    def _refresh_memory_list(self):
-        if hasattr(self, "memory_view") and self.memory_view:
-            return self.memory_view.refresh()
-
-    def _ui_forget(self, mem_id):
-        if hasattr(self, "memory_view") and self.memory_view:
-            return self.memory_view.ui_forget(mem_id)
-
-    # =========================================================================
-    # ЭКРАН 8: НАСТРОЙКИ И ДИАГНОСТИКА (SETTINGS)
-    # =========================================================================
-
-    def _render_settings_view(self):
-        self.settings_view = SettingsView(self.workspace, shell=self)
-        self.settings_view.pack(fill="both", expand=True)
-        self.lbl_val_res = self.settings_view.lbl_val_res
-        self.lbl_backup_res = getattr(self.settings_view, "lbl_backup_res", None)
-
-    def _ui_run_validation(self):
-        if hasattr(self, "settings_view") and self.settings_view:
-            res = self.settings_view.ui_run_validation(val_func=validate_project)
-            self.lbl_val_res = self.settings_view.lbl_val_res
-            return res
-
-    def _ui_export_data(self):
-        if hasattr(self, "settings_view") and self.settings_view:
-            return self.settings_view.ui_export_data()
-
-    def _ui_import_data(self):
-        if hasattr(self, "settings_view") and self.settings_view:
-            return self.settings_view.ui_import_data()
-
-    # =========================================================================
     # Выполнение команд (Command Bar & Worker)
     # =========================================================================
 
@@ -1099,160 +925,30 @@ class AkakiyGUI:
         Регистрирует структурированный рабочий результат выполнения Agent/Sub-Agent/Planner/Tools
         для отображения на Главном экране (Desktop Hub) и в истории сеанса.
         """
-        t_str = time.strftime("%H:%M:%S")
-        r_type = "chat"
-        title = "Выполнение команды"
-        message = ""
-        success = True
-        artifacts = []
-        created_files = []
-        error = None
-
-        if isinstance(payload, dict) or hasattr(payload, "get"):
-            r_type = payload.get("type", "chat")
-            tool_name = payload.get("tool", "")
-            if tool_name and r_type == "tool":
-                r_type = tool_name
-
-            # Проверка ошибок на верхнем и вложенных уровнях
-            if payload.get("success") is False or payload.get("error"):
-                success = False
-                error = payload.get("error") or "Ошибка выполнения"
-
-            res_obj = payload.get("result")
-            if isinstance(res_obj, dict) or hasattr(res_obj, "get"):
-                if res_obj.get("success") is False or bool(res_obj.get("error")):
-                    success = False
-                    error = res_obj.get("error") or res_obj.get("message")
-                inner_res = res_obj.get("result")
-                if isinstance(inner_res, dict) or hasattr(inner_res, "get"):
-                    if inner_res.get("success") is False or bool(inner_res.get("error")):
-                        success = False
-                        error = inner_res.get("error") or inner_res.get("message")
-            elif hasattr(res_obj, "success") and not res_obj.success:
-                success = False
-                error = getattr(res_obj, "error", None) or getattr(res_obj, "message", None)
-
-            # Извлечение основного сообщения
-            ans = payload.get("answer")
-            if not ans and (isinstance(res_obj, dict) or hasattr(res_obj, "get")):
-                ans = res_obj.get("message") or res_obj.get("summary") or res_obj.get("error")
-            elif not ans and hasattr(res_obj, "message"):
-                ans = getattr(res_obj, "message", None)
-            message = str(ans or "")
-
-            # Извлечение созданных файлов
-            c_files = payload.get("created_files") or []
-            if isinstance(c_files, list):
-                for f in c_files:
-                    f_str = str(f)
-                    if f_str not in created_files:
-                        created_files.append(f_str)
-
-            # Извлечение артефактов
-            arts = payload.get("artifacts") or []
-            if isinstance(arts, list):
-                for a in arts:
-                    if isinstance(a, dict):
-                        artifacts.append(a)
-                    elif hasattr(a, "to_dict"):
-                        artifacts.append(a.to_dict())
-                    elif isinstance(a, str):
-                        artifacts.append({"name": Path(a).name, "path": a})
-
-            if res_obj and hasattr(res_obj, "artifacts"):
-                for a in res_obj.artifacts:
-                    a_dict = a.to_dict() if hasattr(a, "to_dict") else {"name": getattr(a, "name", str(a))}
-                    if a_dict not in artifacts:
-                        artifacts.append(a_dict)
-            if res_obj and hasattr(res_obj, "created_files"):
-                for f in res_obj.created_files:
-                    f_str = str(f)
-                    if f_str not in created_files:
-                        created_files.append(f_str)
-
-            # Человекочитаемые заголовки типов
-            titles_map = {
-                "household": "Домашние дела",
-                "tasks": "Управление задачами",
-                "reminders": "Напоминания",
-                "notes": "Заметки",
-                "lists": "Списки дел и покупок",
-                "research": "Аналитическое исследование",
-                "image": "Генерация изображения",
-                "presentation": "Создание презентации",
-                "document": "Создание документа",
-                "coding": "Задача по коду",
-                "file": "Файловая операция",
-                "plan": "Планирование задач",
-                "plan_execution": "Исполнение плана",
-                "chat": "Диалог с ассистентом",
-            }
-            title = titles_map.get(r_type, f"Действие: {r_type}")
-        elif isinstance(payload, str):
-            message = payload
-        else:
-            message = str(payload)
-
-        if not message:
-            message = "Действие успешно завершено." if success else (error or "Ошибка обработки запроса.")
-
-        # Определение domain_badge для UI (HomeView cards & ChatView)
-        domain_badge = None
-        if r_type not in ("plan", "plan_execution"):
-            d_name = None
-            if isinstance(payload, dict):
-                d_name = payload.get("display_name")
-            if not d_name and res_obj:
-                if isinstance(res_obj, dict):
-                    d_name = res_obj.get("display_name") or res_obj.get("data", {}).get("display_name")
-                elif hasattr(res_obj, "data") and isinstance(res_obj.data, dict):
-                    d_name = res_obj.data.get("display_name")
-            if not d_name:
-                d_name = getattr(self, "_active_agent_name", None)
-
-            if d_name:
-                d_lower = d_name.lower()
-                if "домашн" in d_lower or "household" in d_lower:
-                    domain_badge = "🏠 Домашние дела"
-                elif "исследован" in d_lower or "research" in d_lower:
-                    domain_badge = "🔍 Исследования"
-                elif "разработк" in d_lower or "coding" in d_lower:
-                    domain_badge = "💻 Разработка"
-                else:
-                    domain_badge = d_name
-            elif r_type in ("household", "tasks", "reminders", "notes", "lists"):
-                domain_badge = "🏠 Домашние дела"
-            elif r_type == "research":
-                domain_badge = "🔍 Исследования"
-            elif r_type in ("coding", "code"):
-                domain_badge = "💻 Разработка"
-
-        entry = {
-            "type": r_type,
-            "title": title,
-            "domain_badge": domain_badge,
-            "message": message,
-            "query": query,
-            "success": success,
-            "error": error,
-            "created_files": created_files,
-            "artifacts": artifacts,
-            "time": t_str,
-        }
-
+        entry = build_work_result_entry(
+            payload,
+            query=query,
+            active_agent_name=getattr(self, "_active_agent_name", None),
+        )
         self.recent_work_results.append(entry)
         if len(self.recent_work_results) > 25:
             self.recent_work_results.pop(0)
-
         return entry
 
     def _on_send_command(self):
+        self._hide_slash_menu()
         text = self.cmd_input.get().strip()
         if not text or text == self.cmd_placeholder:
             return
 
         self.cmd_input.delete(0, tk.END)
+        if getattr(self, "_attached_clipboard_image", None):
+            self._attached_clipboard_image = None
+            if hasattr(self, "lbl_attached_img") and self.lbl_attached_img:
+                try:
+                    self.lbl_attached_img.pack_forget()
+                except Exception:
+                    pass
         self._append_chat("Вы", text)
         self._append_log("USER", text)
         self._last_submitted_query = text
@@ -1276,9 +972,13 @@ class AkakiyGUI:
 
     def _on_confirmation_requested(self, tool_name: str, kwargs: dict) -> bool:
         """Потокобезопасный вызов модального подтверждения в GUI."""
+        if getattr(self, "_is_closing", False):
+            return False
         self.confirm_event.clear()
         self.queue.put(("request_confirmation", (tool_name, kwargs)))
-        self.confirm_event.wait()
+        while not self.confirm_event.wait(timeout=0.25):
+            if getattr(self, "_is_closing", False):
+                return False
         return self.confirm_result
 
     def _on_action_observed(self, event_type: str, data: dict):
@@ -1301,7 +1001,10 @@ class AkakiyGUI:
             if self.household and rem_id is not None:
                 res = self.household.complete_reminder(rem_id)
                 self.refresh_current_view()
-                if res.get("rescheduled") or reminder.get("repeat"):
+                if isinstance(res, dict) and not res.get("success", False):
+                    err_txt = res.get("error") or res.get("message") or "не удалось завершить напоминание"
+                    self._append_log("ERR", f"Напоминание #{rem_id}: {err_txt}")
+                elif isinstance(res, dict) and (res.get("rescheduled") or reminder.get("repeat")):
                     self._append_log("DONE", f"Повторяющееся напоминание #{rem_id} выполнено.")
                 else:
                     self._append_log("DONE", f"Напоминание #{rem_id} выполнено.")
@@ -1322,9 +1025,15 @@ class AkakiyGUI:
                 reminder_id=f"rem_{rem_id}"
             )
 
-        # Озвучивание напоминания через существующий VoiceService/TTS (если включено в настройках)
+        # Озвучивание напоминания через существующий VoiceService/TTS (если включено и голос не занят)
         speak_enabled = getattr(self.settings, "speak_reminders", True) if self.settings else True
-        if speak_enabled and self.voice and hasattr(self.voice, "tts") and self.voice.tts:
+        voice_busy = (
+            self.voice is not None
+            and hasattr(self.voice, "is_busy")
+            and callable(self.voice.is_busy)
+            and self.voice.is_busy() is True
+        )
+        if speak_enabled and not voice_busy and self.voice and hasattr(self.voice, "tts") and self.voice.tts:
             try:
                 speech_phrase = f"Напоминание: {rem_text}"
                 self.voice.tts.speak(speech_phrase)
@@ -1333,10 +1042,12 @@ class AkakiyGUI:
 
     def _on_hotkey_press(self):
         """Коллбэк нажатия глобального хоткея (вызывается из фонового потока)."""
+        if getattr(self, "_is_closing", False):
+            return
         try:
             self.root.after(0, self._handle_hotkey_press)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"GUI: ошибка планирования _handle_hotkey_press: {e}")
 
     def _handle_hotkey_press(self):
         """Обработка нажатия хоткея в главном UI-потоке."""
@@ -1346,10 +1057,12 @@ class AkakiyGUI:
 
     def _on_hotkey_release(self):
         """Коллбэк отпускания глобального хоткея после удержания (Push-to-Talk)."""
+        if getattr(self, "_is_closing", False):
+            return
         try:
             self.root.after(0, self._handle_hotkey_release)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"GUI: ошибка планирования _handle_hotkey_release: {e}")
 
     def _handle_hotkey_release(self):
         """Обработка отпускания хоткея в главном UI-потоке."""
@@ -1430,11 +1143,21 @@ class AkakiyGUI:
                     active_step=self._active_agent_step
                 )
 
-        if state_name == "success":
+        if self._success_after_id is not None:
             try:
-                self.root.after(1800, lambda: self._set_state("idle") if self.current_state == "success" else None)
+                self.root.after_cancel(self._success_after_id)
             except Exception:
                 pass
+            self._success_after_id = None
+
+        if state_name == "success" and not getattr(self, "_is_closing", False):
+            try:
+                self._success_after_id = self.root.after(
+                    1800,
+                    lambda: self._set_state("idle") if self.current_state == "success" and not self._is_closing else None
+                )
+            except Exception:
+                self._success_after_id = None
 
     def refresh_current_view(self):
         """Реактивно обновляет данные текущего активного экрана без перезагрузки GUI."""
@@ -1481,6 +1204,9 @@ class AkakiyGUI:
     # =========================================================================
 
     def _poll_queue(self):
+        if getattr(self, "_is_closing", False):
+            self._poll_after_id = None
+            return
         try:
             while True:
                 msg_type, data = self.queue.get_nowait()
@@ -1512,6 +1238,9 @@ class AkakiyGUI:
                         artifacts = work_entry.get("artifacts") or []
                         self._append_chat("Акакий", chat_ans, artifacts=artifacts, domain_badge=d_badge)
                         self._append_log("DONE", f"Запрос успешно обработан [{work_entry.get('type')}].")
+                        if hasattr(self, "chat_view") and self.chat_view and hasattr(self.chat_view, "set_suggestions"):
+                            from ui.ux_extras import suggest_followups
+                            self.chat_view.set_suggestions(suggest_followups(data if isinstance(data, dict) else work_entry))
                     self.refresh_current_view()
 
                 elif msg_type == "process_error":
@@ -1686,19 +1415,228 @@ class AkakiyGUI:
 
         if not getattr(self, "_is_closing", False):
             try:
-                self.root.after(40, self._poll_queue)
+                self._poll_after_id = self.root.after(40, self._poll_queue)
+            except Exception:
+                self._poll_after_id = None
+
+    def submit_command_text(self, prompt_text: str) -> None:
+        """Программно вставляет и отправляет команду через Command Bar (для чипсов и палитры)."""
+        clean = str(prompt_text or "").strip()
+        if not clean or getattr(self, "is_busy", False):
+            return
+        if hasattr(self, "cmd_input") and self.cmd_input:
+            self.cmd_input.delete(0, tk.END)
+            self.cmd_input.config(fg=self.FG_WHITE)
+            self.cmd_input.insert(0, clean)
+            self._on_send_command()
+
+    def open_command_palette(self) -> None:
+        """Открывает быструю палитру поиска и переходов Ctrl+K."""
+        try:
+            from ui.ux_extras import CommandPaletteDialog
+            existing = getattr(self, "_palette_dialog", None)
+            if existing is not None and existing.winfo_exists():
+                existing.lift()
+                existing.entry.focus_set()
+                return
+            self._palette_dialog = CommandPaletteDialog(self.root, on_execute=self._execute_palette_item)
+        except Exception as e:
+            logger.debug("Ошибка открытия палитры Ctrl+K: %s", e)
+
+    def _execute_palette_item(self, item: Dict[str, str]) -> None:
+        kind = item.get("kind")
+        target = item.get("target", "")
+        if kind == "nav":
+            self._switch_section(target)
+        elif kind == "pomodoro" and hasattr(self, "pomodoro_widget") and self.pomodoro_widget:
+            self.pomodoro_widget.toggle()
+        elif kind == "power_off":
+            self._on_power_off_models()
+        elif kind == "prompt" and target:
+            self.submit_command_text(target)
+
+    def _on_ctrl_v_paste(self, event=None):
+        """Обработчик Ctrl+V: если в буфере изображение, прикрепляет его для inspect_image/edit_image."""
+        attached = self.paste_clipboard_image()
+        if attached:
+            return "break"
+        return None
+
+    def paste_clipboard_image(self, grab_fn=None) -> Optional[str]:
+        """Пытается сохранить изображение из буфера обмена и сделать его активным в ImageContext."""
+        try:
+            from ui.ux_extras import save_clipboard_image
+            saved = save_clipboard_image(grab_fn=grab_fn)
+            if saved is None:
+                return None
+            saved_str = str(saved)
+            self._attached_clipboard_image = saved_str
+            if hasattr(self, "agent") and self.agent is not None and hasattr(self.agent, "image_context"):
+                self.agent.image_context.set_active_image(saved_str, source="clipboard", prompt="Изображение из буфера")
+            if hasattr(self, "lbl_attached_img") and self.lbl_attached_img and self.lbl_attached_img.winfo_exists():
+                self.lbl_attached_img.config(text=f"📎 {saved.name}")
+                self.lbl_attached_img.pack(side="right", padx=(6, 8))
+            if hasattr(self, "cmd_input") and self.cmd_input:
+                cur = self.cmd_input.get().strip()
+                if not cur or cur == self.cmd_placeholder:
+                    self.cmd_input.delete(0, tk.END)
+                    self.cmd_input.config(fg=self.FG_WHITE)
+                    self.cmd_input.insert(0, "опиши что на картинке")
+            self._append_log("INFO", f"Прикреплено изображение из буфера: {saved_str}")
+            return saved_str
+        except Exception as e:
+            logger.debug("Ошибка вставки изображения из буфера: %s", e)
+            return None
+
+    def _on_cmd_key_release(self, event=None) -> None:
+        if not hasattr(self, "cmd_input") or not self.cmd_input:
+            return
+        val = self.cmd_input.get()
+        if val == self.cmd_placeholder or not val.startswith("/"):
+            self._hide_slash_menu()
+            return
+        from ui.ux_extras import filter_slash_commands
+        matches = filter_slash_commands(val)
+        if not matches:
+            self._hide_slash_menu()
+            return
+        self._show_slash_menu(matches)
+
+    def _show_slash_menu(self, matches: List[Dict[str, str]]) -> None:
+        self._slash_matches = matches
+        if not hasattr(self, "_slash_popup") or self._slash_popup is None or not self._slash_popup.winfo_exists():
+            popup = tk.Toplevel(self.root)
+            popup.overrideredirect(True)
+            popup.configure(bg="#161b22")
+            lb = tk.Listbox(
+                popup,
+                bg="#0d1117", fg=self.FG_WHITE,
+                selectbackground=self.ACCENT_BLUE, selectforeground="#ffffff",
+                font=self.FONT_BODY, height=min(7, len(matches)), bd=1, relief="solid",
+            )
+            lb.pack(fill="both", expand=True)
+            lb.bind("<Double-Button-1>", lambda _e: self._on_slash_selected())
+            lb.bind("<Return>", lambda _e: self._on_slash_selected())
+            self._slash_popup = popup
+            self._slash_listbox = lb
+        else:
+            self._slash_listbox.delete(0, tk.END)
+            self._slash_listbox.config(height=min(7, len(matches)))
+
+        for item in matches:
+            self._slash_listbox.insert(tk.END, f"{item['cmd']} — {item['desc']}")
+        if matches:
+            self._slash_listbox.selection_set(0)
+
+        try:
+            x = self.cmd_input.winfo_rootx()
+            popup_h = min(7, len(matches)) * 22 + 8
+            y = max(20, self.cmd_input.winfo_rooty() - popup_h - 6)
+            self._slash_popup.geometry(f"460x{popup_h}+{x}+{y}")
+        except Exception:
+            pass
+
+    def _hide_slash_menu(self) -> None:
+        popup = getattr(self, "_slash_popup", None)
+        if popup is not None:
+            try:
+                if popup.winfo_exists():
+                    popup.destroy()
             except Exception:
                 pass
+            self._slash_popup = None
+
+    def _on_slash_selected(self) -> None:
+        lb = getattr(self, "_slash_listbox", None)
+        matches = getattr(self, "_slash_matches", [])
+        if lb is None or not matches:
+            return
+        sel = lb.curselection()
+        if not sel:
+            return
+        item = matches[sel[0]]
+        self._hide_slash_menu()
+        action = item.get("action", "")
+        if action.startswith("nav:"):
+            self.cmd_input.delete(0, tk.END)
+            self._switch_section(action.split(":", 1)[1])
+            return
+        if action == "pomodoro:toggle":
+            self.cmd_input.delete(0, tk.END)
+            if hasattr(self, "pomodoro_widget") and self.pomodoro_widget:
+                self.pomodoro_widget.toggle()
+            return
+        insert_txt = item.get("insert", "")
+        if insert_txt:
+            self.cmd_input.delete(0, tk.END)
+            self.cmd_input.config(fg=self.FG_WHITE)
+            self.cmd_input.insert(0, insert_txt)
+            self.cmd_input.focus_set()
+
+    def _on_pomodoro_finish(self, mode: str) -> None:
+        msg = "Фокус-сессия Pomodoro (25 мин) завершена! Время сделать перерыв." if mode == "work" else "Перерыв завершён! Можно вернуться к задачам."
+        self._append_log("DONE", msg)
+        self._append_chat("Акакий", msg)
+        try:
+            from tools.settings import get_app_settings
+            if getattr(get_app_settings(), "notification_sound", True):
+                from notifications.sound import play_system_sound
+                play_system_sound()
+        except Exception:
+            pass
+
+    def _update_llm_chip(self) -> None:
+        """Обновляет индикатор активного LLM-движка (локальный / гибрид / облако)."""
+        if not hasattr(self, "chip_ollama") or not self.chip_ollama:
+            return
+        try:
+            if not self.chip_ollama.winfo_exists():
+                return
+        except Exception:
+            return
+        try:
+            from tools.settings import get_app_settings
+            s = getattr(self, "settings", None) or get_app_settings()
+            mode = getattr(s, "llm_mode", "local_only")
+            cloud_model = getattr(s, "cloud_model", "") or ""
+            if mode == "cloud_only" and cloud_model:
+                self.chip_ollama.config(
+                    text=f"CLOUD: {cloud_model[:18]} ●",
+                    fg=self.ACCENT_CYAN,
+                    bg="#071a26",
+                    highlightbackground="#12425e",
+                )
+            elif mode in ("cloud_with_fallback", "smart_hybrid") and cloud_model:
+                self.chip_ollama.config(
+                    text=f"HYBRID: {cloud_model[:15]} ●",
+                    fg=self.ACCENT_CYAN,
+                    bg="#071a26",
+                    highlightbackground="#12425e",
+                )
+            else:
+                self.chip_ollama.config(
+                    text="QWEN3:8B ●",
+                    fg=self.ACCENT_GREEN,
+                    bg="#091b12",
+                    highlightbackground="#133b25",
+                )
+        except Exception as e:
+            logger.debug("Ошибка обновления индикатора LLM: %s", e)
 
 
 def main():
     """Точка входа для отдельного запуска GUI."""
-    ollama_mgr = get_ollama_manager()
-    success, status_msg = ollama_mgr.start_or_connect()
-    if not success:
-        logger.warning(f"Ollama startup: {status_msg}")
+    from tools.settings import get_app_settings
+    ollama_mgr = None
+    if getattr(get_app_settings(), "llm_mode", "local_only") == "cloud_only":
+        logger.info("LLM startup: режим cloud_only — запуск локального Ollama пропущен.")
     else:
-        logger.info(f"Ollama startup: {status_msg}")
+        ollama_mgr = get_ollama_manager()
+        success, status_msg = ollama_mgr.start_or_connect()
+        if not success:
+            logger.warning(f"Ollama startup: {status_msg}")
+        else:
+            logger.info(f"Ollama startup: {status_msg}")
 
     comfyui_mgr = get_comfyui_manager()
 
@@ -1712,7 +1650,8 @@ def main():
         except Exception:
             pass
         try:
-            ollama_mgr.cleanup()
+            if ollama_mgr is not None:
+                ollama_mgr.cleanup()
         except Exception:
             pass
 

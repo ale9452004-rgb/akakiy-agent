@@ -163,7 +163,8 @@ class AkakiyVisualBridge:
 
     def broadcast_message(self, data: dict) -> None:
         """Рассылает сообщение всем подключенным WebGL-клиентам."""
-        if not self.ws_loop or not self.connected_clients:
+        loop = self.ws_loop
+        if not loop or loop.is_closed() or not self.connected_clients:
             return
 
         msg_str = json.dumps(data)
@@ -175,7 +176,10 @@ class AkakiyVisualBridge:
                 except Exception:
                     self.connected_clients.discard(ws)
 
-        asyncio.run_coroutine_threadsafe(_send_all(), self.ws_loop)
+        try:
+            asyncio.run_coroutine_threadsafe(_send_all(), loop)
+        except RuntimeError:
+            pass
 
     def set_state(self, new_state: str) -> None:
         """Переключает состояние ядра и уведомляет WebGL шейдер."""

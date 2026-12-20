@@ -1,8 +1,32 @@
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 from config import PROJECT_PATH
+
+_IGNORED_PROJECT_DIRS = {
+    ".venv",
+    "__pycache__",
+    ".git",
+    "workers",
+    "data",
+    "models",
+    "backups",
+    "scratch",
+    "node_modules",
+}
+
+
+def _iter_project_files(suffix=None):
+    """Перечисляет файлы проекта, пропуская служебные, внешние и бинарные каталоги."""
+    for dirpath, dirnames, filenames in os.walk(PROJECT_PATH):
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_PROJECT_DIRS)
+        for fname in sorted(filenames):
+            if suffix and not fname.lower().endswith(suffix):
+                continue
+            yield Path(dirpath) / fname
 
 
 def resolve_safe_path(filename, base_path=None):
@@ -43,22 +67,10 @@ def resolve_safe_path(filename, base_path=None):
 
 
 def list_files():
-    files = []
-
-    for file_path in PROJECT_PATH.rglob("*"):
-        if not file_path.is_file():
-            continue
-
-        if ".venv" in file_path.parts:
-            continue
-
-        if "__pycache__" in file_path.parts:
-            continue
-
-        if ".git" in file_path.parts:
-            continue
-
-        files.append(str(file_path.relative_to(PROJECT_PATH)))
+    files = [
+        str(file_path.relative_to(PROJECT_PATH))
+        for file_path in _iter_project_files()
+    ]
 
     return {
         "success": True,
@@ -80,16 +92,7 @@ def find_file(filename):
 
     matches = []
 
-    for file_path in PROJECT_PATH.rglob("*"):
-        if not file_path.is_file():
-            continue
-
-        if ".venv" in file_path.parts:
-            continue
-
-        if "__pycache__" in file_path.parts:
-            continue
-
+    for file_path in _iter_project_files():
         relative_path = str(
             file_path.relative_to(PROJECT_PATH)
         ).replace("\\", "/")
@@ -178,7 +181,7 @@ def validate_python_file(file_path):
     try:
         result = subprocess.run(
             [
-                "python",
+                sys.executable,
                 "-m",
                 "py_compile",
                 str(file_path)
@@ -268,9 +271,14 @@ def edit_file(filename, old_text, new_text, base_path=None):
     print(diff)
     print("--- Конец изменений ---")
 
-    backup_path = file_path.with_suffix(
-        file_path.suffix + ".bak"
-    )
+    resolved_project = PROJECT_PATH.resolve()
+    backups_root = resolved_project / "backups" / "edits"
+    if file_path.is_relative_to(resolved_project):
+        rel_file = file_path.relative_to(resolved_project)
+    else:
+        rel_file = Path(file_path.name)
+    backup_path = backups_root / rel_file.parent / f"{rel_file.name}.bak"
+    backup_path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
         backup_path.write_text(
@@ -335,19 +343,7 @@ def search_files(query):
 
     matches = []
 
-    for file_path in PROJECT_PATH.rglob("*"):
-        if not file_path.is_file():
-            continue
-
-        if ".venv" in file_path.parts:
-            continue
-
-        if "__pycache__" in file_path.parts:
-            continue
-
-        if file_path.suffix.lower() != ".py":
-            continue
-
+    for file_path in _iter_project_files(suffix=".py"):
         try:
             content = file_path.read_text(
                 encoding="utf-8-sig"

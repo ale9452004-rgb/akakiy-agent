@@ -18,7 +18,7 @@ import sys
 import time
 import tkinter as tk
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 WORKSPACE = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WORKSPACE not in sys.path:
@@ -276,26 +276,28 @@ class TestHomeViewWithAkakiyCore(unittest.TestCase):
 
     def test_shell_state_sync_with_core_and_home_view(self):
         """Проверяет сквозную синхронизацию состояния: AkakiyGUI -> AkakiyCore -> HomeView."""
-        gui = AkakiyGUI(
-            root=self.root,
-            agent=MagicMock(),
-            household=self.household,
-            voice=MagicMock()
-        )
-        gui.switch_view("home")
-        self.root.update_idletasks()
+        with patch("gui.GlobalHotKeyManager"):
+            gui = AkakiyGUI(
+                root=self.root,
+                agent=MagicMock(),
+                household=self.household,
+                voice=MagicMock(),
+                comfyui_mgr=MagicMock()
+            )
+            gui.switch_view("home")
+            self.root.update_idletasks()
 
-        # Проверяем переключение в listening
-        gui._set_state("listening")
-        self.assertEqual(gui.current_state, "listening")
-        self.assertEqual(gui.neural_core.state, "listening")
+            # Проверяем переключение в listening
+            gui._set_state("listening")
+            self.assertEqual(gui.current_state, "listening")
+            self.assertEqual(gui.neural_core.state, "listening")
 
-        # Проверяем переключение в success
-        gui._set_state("success")
-        self.assertEqual(gui.current_state, "success")
-        self.assertEqual(gui.neural_core.state, "success")
+            # Проверяем переключение в success
+            gui._set_state("success")
+            self.assertEqual(gui.current_state, "success")
+            self.assertEqual(gui.neural_core.state, "success")
 
-        gui.destroy()
+            gui.destroy()
 
 
 if __name__ == "__main__":

@@ -20,6 +20,19 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent.parent / "data" / "settings.json"
 DEFAULT_VISION_MODEL = "qwen3-vl:4b"
+DEFAULT_LLM_MODE = "local_only"
+VALID_LLM_MODES = ("local_only", "cloud_with_fallback", "smart_hybrid", "cloud_only")
+_CORE_SETTING_KEYS = (
+    "notification_sound",
+    "speak_reminders",
+    "vision_model",
+    "llm_mode",
+    "cloud_provider_url",
+    "cloud_model",
+    "cloud_share_memory",
+    "cloud_allow_files",
+    "allow_network_tools",
+)
 
 
 class AppSettings:
@@ -35,9 +48,20 @@ class AppSettings:
         self.notification_sound: bool = True
         self.speak_reminders: bool = True
         self.vision_model: str = DEFAULT_VISION_MODEL
+        self.llm_mode: str = DEFAULT_LLM_MODE
+        self.cloud_provider_url: str = ""
+        self.cloud_model: str = ""
+        self.cloud_share_memory: bool = False
+        self.cloud_allow_files: bool = False
+        self.allow_network_tools: bool = False
         self.extra_settings: Dict[str, Any] = {}
 
         self.load()
+
+    @staticmethod
+    def _normalize_llm_mode(value: Any) -> str:
+        raw = str(value or "").strip().lower()
+        return raw if raw in VALID_LLM_MODES else DEFAULT_LLM_MODE
 
     def load(self) -> bool:
         """Загружает настройки из JSON-файла, если он существует."""
@@ -58,9 +82,15 @@ class AppSettings:
                         if isinstance(raw_vision, str) and raw_vision.strip()
                         else DEFAULT_VISION_MODEL
                     )
+                    self.llm_mode = self._normalize_llm_mode(data.get("llm_mode"))
+                    self.cloud_provider_url = str(data.get("cloud_provider_url") or "").strip()
+                    self.cloud_model = str(data.get("cloud_model") or "").strip()
+                    self.cloud_share_memory = bool(data.get("cloud_share_memory", False))
+                    self.cloud_allow_files = bool(data.get("cloud_allow_files", False))
+                    self.allow_network_tools = bool(data.get("allow_network_tools", False))
                     self.extra_settings = {
                         k: v for k, v in data.items()
-                        if k not in ("notification_sound", "speak_reminders", "vision_model")
+                        if k not in _CORE_SETTING_KEYS
                     }
                     return True
             except Exception as e:
@@ -93,6 +123,12 @@ class AppSettings:
                 "notification_sound": self.notification_sound,
                 "speak_reminders": self.speak_reminders,
                 "vision_model": self.vision_model,
+                "llm_mode": self.llm_mode,
+                "cloud_provider_url": self.cloud_provider_url,
+                "cloud_model": self.cloud_model,
+                "cloud_share_memory": self.cloud_share_memory,
+                "cloud_allow_files": self.cloud_allow_files,
+                "allow_network_tools": self.allow_network_tools,
             }
             res.update(self.extra_settings)
             return res
@@ -114,9 +150,21 @@ class AppSettings:
                     if isinstance(raw_vision, str) and raw_vision.strip()
                     else DEFAULT_VISION_MODEL
                 )
+            if "llm_mode" in data:
+                self.llm_mode = self._normalize_llm_mode(data["llm_mode"])
+            if "cloud_provider_url" in data:
+                self.cloud_provider_url = str(data["cloud_provider_url"] or "").strip()
+            if "cloud_model" in data:
+                self.cloud_model = str(data["cloud_model"] or "").strip()
+            if "cloud_share_memory" in data:
+                self.cloud_share_memory = bool(data["cloud_share_memory"])
+            if "cloud_allow_files" in data:
+                self.cloud_allow_files = bool(data["cloud_allow_files"])
+            if "allow_network_tools" in data:
+                self.allow_network_tools = bool(data["allow_network_tools"])
 
             for k, v in data.items():
-                if k not in ("notification_sound", "speak_reminders", "vision_model"):
+                if k not in _CORE_SETTING_KEYS:
                     self.extra_settings[k] = v
 
             if save:
@@ -125,12 +173,8 @@ class AppSettings:
     def get(self, key: str, default: Any = None) -> Any:
         """Получение произвольной настройки по ключу."""
         with self._lock:
-            if key == "notification_sound":
-                return self.notification_sound
-            elif key == "speak_reminders":
-                return self.speak_reminders
-            elif key == "vision_model":
-                return self.vision_model
+            if key in _CORE_SETTING_KEYS:
+                return getattr(self, key)
             return self.extra_settings.get(key, default)
 
     def set(self, key: str, value: Any, save: bool = True) -> None:
@@ -146,6 +190,18 @@ class AppSettings:
                     if isinstance(value, str) and value.strip()
                     else DEFAULT_VISION_MODEL
                 )
+            elif key == "llm_mode":
+                self.llm_mode = self._normalize_llm_mode(value)
+            elif key == "cloud_provider_url":
+                self.cloud_provider_url = str(value or "").strip()
+            elif key == "cloud_model":
+                self.cloud_model = str(value or "").strip()
+            elif key == "cloud_share_memory":
+                self.cloud_share_memory = bool(value)
+            elif key == "cloud_allow_files":
+                self.cloud_allow_files = bool(value)
+            elif key == "allow_network_tools":
+                self.allow_network_tools = bool(value)
             else:
                 self.extra_settings[key] = value
 

@@ -88,7 +88,6 @@ class SpeechToTextEngine:
         project_root = Path(__file__).resolve().parent.parent
         candidates = [
             project_root / "models" / "vosk-model-small-ru-0.22",
-            Path(r"c:\Akakiy agent\models\vosk-model-small-ru-0.22"),
         ]
 
         # Также проверяем любые подпапки в models/

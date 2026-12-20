@@ -80,9 +80,9 @@ class TestAgentMultiAgentIntegration(unittest.TestCase):
         res = self.agent.process("создай задачу купить свежее молоко")
 
         self.assertTrue(res["success"])
-        # CompatibleType: type равен и 'tasks', и 'tool'
+        # Канонический тип домена + метаданные обратной совместимости legacy_type == 'tool'
         self.assertEqual(res["type"], "tasks")
-        self.assertEqual(res["type"], "tool")
+        self.assertEqual(res.get("legacy_type"), "tool")
         self.assertEqual(res["tool"], "create_task")
         self.assertIn("купить свежее молоко", res["answer"])
         self.assertIsInstance(res["result"], AgentResult)

@@ -10,12 +10,12 @@
 
 ### Ключевые характеристики
 * **Среда выполнения**: Python 3.13, Windows PowerShell, виртуальное окружение `.venv`.
-* **LLM-бэкенд**: Локальный сервер Ollama (`http://localhost:11434/api/chat`), основная модель `qwen3:8b` (Native Tool Calling) и локальная Vision-модель `qwen3-vl:4b` (`inspect_image`).
+* **LLM-бэкенд**: По умолчанию локальный сервер Ollama (`http://localhost:11434/api/chat`, `qwen3:8b` + Vision `qwen3-vl:4b`), опционально гибридный OpenAI-совместимый шлюз `HybridLLMClient` (`tools/cloud_llm.py`) с DPAPI-хранилищем ключей (`tools/secrets.py`).
 * **Взаимодействие**:
   * **Консольный терминал (CLI)**: интерактивный REPL (`main.py`).
-  * **Графический интерфейс (GUI 2.0)**: полноэкранный Desktop Hub 1920x1280 на Tkinter (`gui.py`) с процедурной 3D-визуализацией Neural Core (`ui/neural_core.py`).
-  * **Голосовой режим (Voice UX)**: локальное распознавание речи Vosk (`voice/stt.py`) + синтез речи pyttsx3/SAPI5 (`voice/tts.py`) под управлением `voice/service.py`.
-* **Хранение данных**: Локальные изолированные JSON-хранилища в папке `data/` (`memory.json`, `household.json`), исключённые из Git-репозитория.
+  * **Графический интерфейс (GUI 2.0 / UX 2.5)**: полноэкранный Desktop Hub 1920x1280 на Tkinter (`gui.py`, `ui/ux_extras.py`: палитра `Ctrl+K`, `/` слэш-команды, `Ctrl+V` фото из буфера, чипсы-подсказки и Pomodoro-виджет) с 3D-визуализацией Neural Core (`ui/neural_core.py`).
+  * **Голосовой режим (Voice UX)**: локальное распознавание речи Vosk (`voice/stt.py`) + синтез речи pyttsx3/Silero (`voice/tts.py`), отбивки (`voice/cues.py`) и диктофон (`voice/recorder.py`) под управлением `voice/service.py`.
+* **Хранение данных**: Локальные изолированные JSON-хранилища в папке `data/` (`memory.json`, `household.json`, `macros.json`, `habits.json`, `settings.json`, зашифрованный `secrets.bin`), исключённые из Git-репозитория.
 
 ---
 
@@ -62,19 +62,19 @@
 ### 3.1. Слой представления (Presentation Layer)
 * [main.py](file:///c:/Akakiy%20agent/main.py): Консольная точка входа. Запускает цикл REPL (`while True`), передаёт запросы пользователя в `Agent.process()`, форматирует результаты через `cli_formatters.py`.
 * [cli_formatters.py](file:///c:/Akakiy%20agent/cli_formatters.py): Цветовое и табличное форматирование ответов агента, планов и шагов выполнения в консоли.
-* [gui.py](file:///c:/Akakiy%20agent/gui.py): Полноэкранный Desktop Hub (1920x1280). Включает:
+* [gui.py](file:///c:/Akakiy%20agent/gui.py): Полноэкранный Desktop Hub (1920x1280) поверх модульных примесей (`ui/gui_views_mixin.py`, `ui/work_results.py`). Включает:
   * **Topbar (80px)**: статус системы, голосовой чип, часы и дата, индикаторы моделей.
   * **Sidebar (280px)**: постоянная навигация рабочего пространства (Главная, Чат, Задачи, Напоминания, Заметки, Списки, Память, Настройки).
-  * **Main Workspace**: реактивные экраны для просмотра, CRUD-операций и отображения рабочих результатов.
-  * **Command Bar (96px)**: нижняя панель ввода команд (пользователь остаётся на текущем экране без принудительного перехода в Чат), микрофон «🎙 Голос / ⏹ Стоп», регистрация структурированных рабочих результатов (`record_work_result`) и реактивное обновление `refresh_current_view()`.
-  * **Асинхронная очередь (`queue.Queue`)**: потокобезопасная передача результатов агента, субагентов, состояний голоса и модальных окон подтверждений (`request_confirmation`).
-* [ui/neural_core.py](file:///c:/Akakiy%20agent/ui/neural_core.py): UI-компонент Neural Core. Процедурная 3D-проекция пульсирующей нейросферы на `tk.Canvas`. Отражает состояния (`idle`, `thinking`, `working`, `listening`, `speaking`, `error`) и реагирует на реальную громкость речи (RMS аудио).
+  * **Main Workspace**: реактивные экраны (`ui/views/`) для просмотра, CRUD-операций и отображения рабочих результатов.
+  * **Command Bar (96px)**: нижняя панель ввода команд (пользователь остаётся на текущем экране без принудительного перехода в Чат), микрофон «🎙 Голос / ⏹ Стоп», регистрация структурированных рабочих результатов (`build_work_result_entry`) и реактивное обновление `refresh_current_view()`.
+  * **Асинхронная очередь (`queue.Queue`) и чистое завершение**: потокобезопасная передача результатов и корректная отмена `after`-таймеров (`_cancel_after_jobs()`).
+* [ui/akakiy_core.py](file:///c:/Akakiy%20agent/ui/akakiy_core.py), [ui/neural_core.py](file:///c:/Akakiy%20agent/ui/neural_core.py), [ui/cloud.py](file:///c:/Akakiy%20agent/ui/cloud.py): Единый UI-компонент процедурной 3D-нейросферы (`AkakiyCore`) и совместимые фасады (`NeuralCore`, `AkakiyCloud`) без дублирования движка Canvas. Отражает 7 состояний и реагирует на громкость речи (RMS аудио).
 * [ui/views/](file:///c:/Akakiy%20agent/ui/views/): Пакет модульных экранов рабочего пространства (Main Workspace):
   * [ui/views/base.py](file:///c:/Akakiy%20agent/ui/views/base.py): Базовый класс `BaseView(tk.Frame)` с единым контрактом `render()` / `refresh()`, темой оформления и доступом к сервисам через Shell.
   * [ui/views/home.py](file:///c:/Akakiy%20agent/ui/views/home.py): Модульный экран дашборда (`HomeView`: состояние дня и сводка «Сегодня» с кнопкой «⚡ Сводка дня», 3D Neural Core, быстрые карточки задач, ближайших событий и напоминаний, списков дел, блок недавней активности и рабочих результатов Акакия со статусами субагентов и артефактами, блок последних заметок).
   * [ui/views/chat.py](file:///c:/Akakiy%20agent/ui/views/chat.py): Модульный рабочий экран диалога (`ChatView`: выделенный экран общения и логов, двухколоночный чат с форматированным выделением артефактов и логом инструментов и процессов).
   * [ui/views/tasks.py](file:///c:/Akakiy%20agent/ui/views/tasks.py): Модульный экран задач (`TasksView`, фильтрация поиска, пагинация, создание, выполнение, удаление).
-  * [ui/views/reminders.py](file:///c:/Akakiy%20agent/ui/views/reminders.py): Модульный экран напоминаний (`RemindersView`, создание разовых и повторяющихся правил, бейджи регулярности, отметка выполнения, удаление).
+  * [ui/views/reminders.py](file:///c:/Akakiy%20agent/ui/views/reminders.py): Модульный экран напоминаний (`RemindersView`, поиск по тексту/времени/#ID, пагинация через `PagedListController`, создание разовых и повторяющихся правил, бейджи регулярности, отметка выполнения, удаление).
   * [ui/views/lists.py](file:///c:/Akakiy%20agent/ui/views/lists.py): Модульный экран списков (`ListsView`, фильтрация поиска по названию и #ID, пагинация списков, создание, чекбоксы пунктов, удаление).
   * [ui/views/memory.py](file:///c:/Akakiy%20agent/ui/views/memory.py): Модульный экран памяти (`MemoryView`, фильтрация поиска по тексту и #ID, пагинация, ручное добавление, удаление фактов).
   * [ui/views/settings.py](file:///c:/Akakiy%20agent/ui/views/settings.py): Модульный экран настроек, валидации и резервного копирования (`SettingsView`, тумблеры звука уведомлений и TTS, запуск валидации, экспорт и импорт пользовательских данных).
@@ -100,7 +100,7 @@
   * **Positive Conditioning**: перевод и структурирование описания на английский язык для OpenCLIP/CLIP SDXL с явной фиксацией числа объектов (`solo, single <subject>, 1<subject>`) и тегами реализма (`photorealistic, 8k resolution, sharp focus, cinematic lighting`).
   * **Negative Conditioning**: контекстное формирование отрицательного промпта для KSampler с подавлением дублирования объектов (`multiple <subjects>, two <subjects>, extra animals, crowd`), конфликтующих окрасов (`white fur, black fur` при запросе рыжего кота) и анатомических артефактов.
   * **Обобщённость**: одинаково точно работает как для животных, так и для людей, архитектуры, транспорта и природных ландшафтов.
-* [tools/router.py](file:///c:/Akakiy%20agent/tools/router.py): Класс `CommandRouter`.
+* [tools/router.py](file:///c:/Akakiy%20agent/tools/router.py) + [tools/router_image.py](file:///c:/Akakiy%20agent/tools/router_image.py): Класс `CommandRouter(ImageRoutingMixin)`.
   * **Детерминированная маршрутизация (Fast-Path, < 1 мс)**: распознавание типовых команд без обращения к LLM.
   * **Обработка замечаний и ревизия генераций (`match_image_feedback`)**: распознавание критики к ранее созданным изображениям («Ты сгенерировал двух котов, а я просил одного и рыжего», «Тут два кота вместо одного, переделай»), объединение контекста предыдущего промпта с новыми ограничениями и запуск повторной генерации без шаблонных отписок.
   * **Нормализация обращений и вежливости**: централизованная функция `strip_call_prefixes()` отсекает вводные слова («Акакий, ...», «Пожалуйста, ...», «Давай, ...») во всех методах маршрутизатора (`choose_tool`, `match_memory`, `match_plan`, `match_image`, `match_image_feedback`, `route`).
@@ -113,7 +113,7 @@
   * **Явная маршрутизация субагентов**: метод `match_subagent()` для прямого вызова зарегистрированных агентов (`субагент <name>: <task>`, `запусти субагента <name>: <task>`).
 * [tools/agent.py](file:///c:/Akakiy%20agent/tools/agent.py): Класс `Agent`.
   * **Оркестрация конвейера**: прозрачная цепочка `CommandRouter (memory/plan/media fast-path)` $\to$ `TeamworkCoordinator` $\to$ `Project Tools` $\to$ `MultiAgentBridge (HouseholdAgent, ResearchAgent, Domain Agents)` $\to$ `Legacy Fast-Path Fallback` $\to$ `SkillRegistry` $\to$ `Native Tool Calling (Ollama)`.
-  * **Интеграция с MultiAgentBridge**: бесшовное перенаправление бытовых и исследовательских запросов в новую multi-agent подсистему с сохранением совместимого типа (`CompatibleType`), полей `result`, `artifacts`, `tool`, фиксацией в `ContextManager` и сохранением `_last_result`.
+  * **Интеграция с MultiAgentBridge**: бесшовное перенаправление доменных запросов в multi-agent подсистему с каноническим типом ответа и метаданными обратной совместимости `legacy_type == "tool"`, полями `result`, `artifacts`, `tool`, фиксацией в `ContextManager` и сохранением `_last_result`.
   * **Маршрутизация к Sub-Agent'ам**: прямое исполнение `route_type == "image"` и `route_type == "subagent"` через `run_subagent(name, task=...)` с изоляцией VRAM, фиксацией хода диалога в `ContextManager` и возвратом структурированного результата.
   * **Интеграция навыков**: выбор активного навыка через `SkillRegistry` для контекстной фильтрации инструментов.
   * **Multi-turn loop**: до 5 раундов вызова инструментов Ollama Native Tool Calling за один ход; динамический скоупинг 5 image-инструментов на мультимодальных запросах и однократное самоисправление ошибок аргументов (`MAX_SCHEMA_RETRIES = 1`).
@@ -151,9 +151,9 @@
   * `SubAgent` (`tools/agents/base.py`): Базовый абстрактный контракт независимого агента с методом `run(context: AgentContext) -> AgentResult` и валидацией контекста.
   * `AgentContext` (`tools/agents/context.py`): Унифицированный контракт контекста задач multi-agent системы (`task`, `instruction`, `task_id`, `root_task_id`, `task_type`, `status`, `files`, `file_metadata`, `previous_results`, `metadata`, `parent_agent`, `parent_context`). Поддерживает доступ по словарному протоколу (`ctx["key"]`), управление метаданными файлов, структурированное индексирование результатов субагентов, иерархию parent/child (`create_child_context`) с изоляцией состояния и цикл-безопасную JSON-сериализацию.
   * `AgentResult` и `Artifact` (`tools/agents/result.py`): Унифицированный результат выполнения (`success`, `message`, `created_files`, `data`, `error`, `artifacts`). Включает отдельную модель `Artifact` (имя, путь, содержимое, метаданные) и классификатор `ArtifactType` (image, document, file, text, code, audio, data) с автоопределением. Поддерживает двустороннюю синхронизацию с `created_files`, фильтрацию по типу (`images`), фабрики `ok`/`fail` и 100% обратную совместимость через dict-like интерфейс.
-  * `AgentRegistry` (`tools/agents/registry.py`): Потокобезопасный реестр с поиском, динамическим включением/отключением и синглтоном `get_agent_registry()`.
+  * `AgentRegistry` (`tools/agents/registry.py`) и `AgentRegistry` (`agents/registry.py`): Потокобезопасные реестры на общей основе `BaseAgentRegistry` (`agents/common.py`) плюс универсальный адаптер `SubAgentAdapter` (`agents/adapter.py`) для интеграции воркеров `tools/agents` в контракт `BaseAgent`.
   * `EchoAgent` (`tools/agents/echo.py`): Эталонный тестовый Sub-Agent для отладки передачи контекста, генерации файлов и симуляции сбоев.
-  * `ImageAgent` (`tools/agents/image.py`): Специализированный Sub-Agent генерации и редактирования изображений через изолированный HTTP Worker на базе ComfyUI (`127.0.0.1:8188`, SDXL-Lightning 4-step). Поддерживает генерацию с нуля (`build_workflow`), `img2img` (`build_img2img_workflow`), точечный Masked Inpainting (`build_inpaint_workflow` через `LoadImageMask` + `SetLatentNoiseMask` / `InpaintModelConditioning` по feathered PIL-маске `mask_bbox`/`mask_path`) и ControlNet (`build_controlnet_workflow` через `ControlNetLoader`, встроенный `Canny` и `ControlNetApplyAdvanced`). Включает аудит локальных моделей (`has_controlnet_openpose()`, `has_controlnet_canny()`, `find_controlnet_model()`, `has_inpaint_model()`, `get_inpaint_checkpoint()`), честное информирование при нехватке весов, временный staging в `workers/comfyui/input/` с гарантированной очисткой в `finally` и освобождение VRAM через `/free`.
+  * `ImageAgent` (`tools/agents/image.py`) + [comfyui_client.py](file:///c:/Akakiy%20agent/tools/agents/comfyui_client.py) + [image_workflows.py](file:///c:/Akakiy%20agent/tools/agents/image_workflows.py): Специализированный Sub-Agent генерации и редактирования изображений через изолированный HTTP Worker на базе ComfyUI (`127.0.0.1:8188`, SDXL-Lightning 4-step). Поддерживает генерацию с нуля (`build_workflow`), `img2img` (`build_img2img_workflow`), точечный Masked Inpainting (`build_inpaint_workflow` через `LoadImageMask` + `SetLatentNoiseMask` / `InpaintModelConditioning` по feathered PIL-маске `mask_bbox`/`mask_path`) и ControlNet (`build_controlnet_workflow` через `ControlNetLoader`, встроенный `Canny` и `ControlNetApplyAdvanced`). Включает аудит локальных моделей (`has_controlnet_openpose()`, `has_controlnet_canny()`, `find_controlnet_model()`, `has_inpaint_model()`, `get_inpaint_checkpoint()`), честное информирование при нехватке весов, временный staging в `workers/comfyui/input/` с гарантированной очисткой в `finally` и единоразовое освобождение VRAM через `VRAMManager` / `/free`.
 * [tools/image_tools.py](file:///c:/Akakiy%20agent/tools/image_tools.py): Инструментальный слой Native Tool Calling для изображений (`generate_image`, `edit_image`, `inspect_image`, `get_active_image`, `select_image`) с обходом устаревших словарных ограничений для английских SDXL-промптов Qwen, нормализацией `mask_bbox` [0..1] и синхронизацией `ImageContextTracker`.
 * [tools/image_context.py](file:///c:/Akakiy%20agent/tools/image_context.py): Класс `ImageContextTracker` — компонент Image Context с персистентностью на диск (`data/image_context.json`). Отслеживает активное изображение (`active_image_path`), исходный оригинал (`root_image_path`), цепочки последовательных модификаций (root -> edit_1 -> edit_2) без перезаписи исходных файлов, валидирует файлы на диске (`is_valid_on_disk`) и обеспечивает обратную совместимость с `_last_image_result`.
 * [tools/edit_planner.py](file:///c:/Akakiy%20agent/tools/edit_planner.py): Класс `EditPlanner` и модель `EditPlan` — компонент Edit Planner. Преобразует произвольные инструкции модификации (формы, пропорции, свет, цвета, материалы, окружение, стили, добавление/удаление объектов) в структурированный план с выбором режима обработки (img2img, pose_control, inpaint), адаптивным расчетом `denoise` и компиляцией промптов через `PromptCompiler`.
@@ -435,7 +435,8 @@ Agent.process(user_input)
     ├─► CommandRouter (детерминированная маршрутизация и fast-paths):
     │      ├─ Долговременная память ──────► PersistentMemory (remember, recall, search, forget, clear, remember_result)
     │      ├─ Планирование (Planner v2) ──► TaskPlan v2 (валидация графа, depends_on) -> PlanExecutor
-    │      ├─ Sub-Agents (8 агентов)   ──► run_subagent() -> AgentContext -> AgentResult / Artifacts
+    │      ├─ Sub-Agents (10 агентов)  ──► run_subagent() -> AgentContext -> AgentResult / Artifacts
+│      │   (Echo, Image, Presentation, Document, Research, Coding, File, WebArtifact, Spreadsheet, Video)
     │      ├─ Teamwork Preview          ──► TeamworkCoordinator.run(user_request, initial_context)
     │      ├─ Быстрые инструменты       ──► execute_tool() -> Dispatcher
     │      └─ Чат / Свободный диалог    ──► SkillRegistry -> Ollama Native Tool Calling

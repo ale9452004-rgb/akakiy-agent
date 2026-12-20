@@ -141,7 +141,10 @@ class TestAgentRouterWithHousehold(unittest.TestCase):
             "найди файл main.py",
             "что такое квантовая механика?",
             "расскажи анекдот",
-            "сделай коммит в git"
+            "сделай коммит в git",
+            "реши задачу по физике про движение тела",
+            "оптимизируй задачу сортировки массива на Python",
+            "заметка разработчика про архитектуру Docker",
         ]
         for q in irrelevant:
             with self.subTest(query=q):

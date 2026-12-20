@@ -267,8 +267,8 @@ class AgentExecutor:
                 if isinstance(result, dict) and "success" in result:
                     try:
                         result = AgentResult.from_dict(result)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.debug(f"AgentExecutor: ошибка преобразования dict -> AgentResult для '{agent_name}': {e}")
 
             if not isinstance(result, AgentResult):
                 fail_res = AgentResult.fail(

@@ -9,6 +9,7 @@
 5. Обновление in-memory состояния менеджеров без необходимости перезапуска приложения.
 """
 
+from contextlib import ExitStack
 from datetime import datetime
 import json
 import logging
@@ -144,13 +145,22 @@ def export_data(
     except Exception:
         pass
 
-    tasks = list(getattr(h_mgr, "tasks", []))
-    reminders = list(getattr(h_mgr, "reminders", []))
-    notes = list(getattr(h_mgr, "notes", []))
-    lists = dict(getattr(h_mgr, "lists", {}))
-    counters = dict(getattr(h_mgr, "counters", {"task": 0, "reminder": 0, "note": 0}))
+    with ExitStack() as stack:
+        h_lock = getattr(h_mgr, "_lock", None)
+        if h_lock is not None:
+            stack.enter_context(h_lock)
+        m_pers = getattr(m_mgr, "persistent", None)
+        m_lock = getattr(m_pers, "_lock", None) if m_pers is not None else getattr(m_mgr, "_lock", None)
+        if m_lock is not None:
+            stack.enter_context(m_lock)
 
-    memories = list(getattr(m_mgr, "memories", []))
+        tasks = list(getattr(h_mgr, "tasks", []))
+        reminders = list(getattr(h_mgr, "reminders", []))
+        notes = list(getattr(h_mgr, "notes", []))
+        lists = {k: list(v) for k, v in dict(getattr(h_mgr, "lists", {})).items()}
+        counters = dict(getattr(h_mgr, "counters", {"task": 0, "reminder": 0, "note": 0}))
+
+        memories = [dict(e) if isinstance(e, dict) else e for e in getattr(m_mgr, "memories", [])]
 
     stats = {
         "tasks_count": len(tasks),
@@ -259,60 +269,69 @@ def import_data(
     h_payload = inner_data["household"]
     m_payload = inner_data["memory"]
 
-    # Транзакционная запись новых данных
-    try:
-        # 1. Запись household.json
-        h_storage.parent.mkdir(parents=True, exist_ok=True)
-        h_tmp = h_storage.with_suffix(".tmp")
-        with open(h_tmp, "w", encoding="utf-8") as f:
-            json.dump(h_payload, f, ensure_ascii=False, indent=2)
+    with ExitStack() as stack:
+        h_lock = getattr(h_mgr, "_lock", None)
+        if h_lock is not None:
+            stack.enter_context(h_lock)
+        m_pers = getattr(m_mgr, "persistent", None)
+        m_lock = getattr(m_pers, "_lock", None) if m_pers is not None else getattr(m_mgr, "_lock", None)
+        if m_lock is not None:
+            stack.enter_context(m_lock)
 
-        # 2. Запись memory.json
-        m_storage.parent.mkdir(parents=True, exist_ok=True)
-        m_tmp = m_storage.with_suffix(".tmp")
-        with open(m_tmp, "w", encoding="utf-8") as f:
-            json.dump(m_payload, f, ensure_ascii=False, indent=2)
-
-        # Атомарное перемещение
-        if h_storage.exists():
-            os.replace(h_tmp, h_storage)
-        else:
-            h_tmp.rename(h_storage)
-
-        if m_storage.exists():
-            os.replace(m_tmp, m_storage)
-        else:
-            m_tmp.rename(m_storage)
-
-    except Exception as write_err:
-        logger.error(f"Ошибка при импорте данных, выполняется откат: {write_err}", exc_info=True)
-        # Откат к снимкам
+        # Транзакционная запись новых данных
         try:
-            if h_backup_bytes is not None:
-                h_storage.write_bytes(h_backup_bytes)
-            elif h_storage.exists():
-                h_storage.unlink()
+            # 1. Запись household.json
+            h_storage.parent.mkdir(parents=True, exist_ok=True)
+            h_tmp = h_storage.with_suffix(".tmp")
+            with open(h_tmp, "w", encoding="utf-8") as f:
+                json.dump(h_payload, f, ensure_ascii=False, indent=2)
 
-            if m_backup_bytes is not None:
-                m_storage.write_bytes(m_backup_bytes)
-            elif m_storage.exists():
-                m_storage.unlink()
-        except Exception as rollback_err:
-            logger.critical(f"Критическая ошибка при откате импорта: {rollback_err}", exc_info=True)
+            # 2. Запись memory.json
+            m_storage.parent.mkdir(parents=True, exist_ok=True)
+            m_tmp = m_storage.with_suffix(".tmp")
+            with open(m_tmp, "w", encoding="utf-8") as f:
+                json.dump(m_payload, f, ensure_ascii=False, indent=2)
 
-        return {
-            "success": False,
-            "error": f"Ошибка импорта данных (выполнен откат): {write_err}"
-        }
+            # Атомарное перемещение
+            if h_storage.exists():
+                os.replace(h_tmp, h_storage)
+            else:
+                h_tmp.rename(h_storage)
 
-    # 3. Горячее обновление данных в памяти менеджеров
-    try:
-        if hasattr(h_mgr, "reload") and callable(h_mgr.reload):
-            h_mgr.reload()
-        if hasattr(m_mgr, "reload") and callable(m_mgr.reload):
-            m_mgr.reload()
-    except Exception as reload_err:
-        logger.warning(f"Данные сохранены на диск, но возникла ошибка при обновлении объектов в памяти: {reload_err}")
+            if m_storage.exists():
+                os.replace(m_tmp, m_storage)
+            else:
+                m_tmp.rename(m_storage)
+
+        except Exception as write_err:
+            logger.error(f"Ошибка при импорте данных, выполняется откат: {write_err}", exc_info=True)
+            # Откат к снимкам
+            try:
+                if h_backup_bytes is not None:
+                    h_storage.write_bytes(h_backup_bytes)
+                elif h_storage.exists():
+                    h_storage.unlink()
+
+                if m_backup_bytes is not None:
+                    m_storage.write_bytes(m_backup_bytes)
+                elif m_storage.exists():
+                    m_storage.unlink()
+            except Exception as rollback_err:
+                logger.critical(f"Критическая ошибка при откате импорта: {rollback_err}", exc_info=True)
+
+            return {
+                "success": False,
+                "error": f"Ошибка импорта данных (выполнен откат): {write_err}"
+            }
+
+        # 3. Горячее обновление данных в памяти менеджеров
+        try:
+            if hasattr(h_mgr, "reload") and callable(h_mgr.reload):
+                h_mgr.reload()
+            if hasattr(m_mgr, "reload") and callable(m_mgr.reload):
+                m_mgr.reload()
+        except Exception as reload_err:
+            logger.warning(f"Данные сохранены на диск, но возникла ошибка при обновлении объектов в памяти: {reload_err}")
 
     stats = backup_dict.get("stats", {
         "tasks_count": len(h_payload.get("tasks", [])),

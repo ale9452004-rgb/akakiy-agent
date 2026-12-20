@@ -1,5 +1,6 @@
 import base64
 from pathlib import Path
+import threading
 from typing import Any, Dict, List, Optional, Union
 
 import requests
@@ -38,6 +39,7 @@ def encode_images_base64(images: Union[str, Path, bytes, bytearray, List[Any], t
 
 class OllamaClient:
     def __init__(self, max_history: int = 24, model: Optional[str] = None):
+        self._lock = threading.RLock()
         self.max_history = max_history
         self.model = model or MODEL
         self.base_system_prompt = (
@@ -53,45 +55,50 @@ class OllamaClient:
 
     def set_system_prompt(self, content: str):
         """Обновляет системный промпт модели (включая факты из долговременной памяти)."""
-        if self.messages and self.messages[0].get("role") == "system":
-            self.messages[0]["content"] = content
-        else:
-            self.messages.insert(0, {"role": "system", "content": content})
+        with self._lock:
+            if self.messages and self.messages[0].get("role") == "system":
+                self.messages[0]["content"] = content
+            else:
+                self.messages.insert(0, {"role": "system", "content": content})
 
     def get_system_prompt(self) -> str:
         """Возвращает текущий системный промпт."""
-        if self.messages and self.messages[0].get("role") == "system":
-            return self.messages[0].get("content", "")
-        return self.base_system_prompt
+        with self._lock:
+            if self.messages and self.messages[0].get("role") == "system":
+                return self.messages[0].get("content", "")
+            return self.base_system_prompt
 
     def _trim_history(self):
         """Ограничивает историю сообщений скользящим окном, сохраняя системный промпт."""
-        if len(self.messages) > self.max_history:
-            system_msg = self.messages[0] if (self.messages and self.messages[0].get("role") == "system") else None
-            recent = self.messages[-(self.max_history - 1):]
-            if system_msg:
-                self.messages = [system_msg] + [m for m in recent if m.get("role") != "system"]
-            else:
-                self.messages = recent
+        with self._lock:
+            if len(self.messages) > self.max_history:
+                system_msg = self.messages[0] if (self.messages and self.messages[0].get("role") == "system") else None
+                recent = self.messages[-(self.max_history - 1):]
+                if system_msg:
+                    self.messages = [system_msg] + [m for m in recent if m.get("role") != "system"]
+                else:
+                    self.messages = recent
 
     def add_interaction(self, user_text: str, assistant_text: str):
         """Добавляет завершённый диалоговый ход в историю для сохранения контекста."""
-        self.messages.append({
-            "role": "user",
-            "content": str(user_text)
-        })
-        self.messages.append({
-            "role": "assistant",
-            "content": str(assistant_text)
-        })
-        self._trim_history()
+        with self._lock:
+            self.messages.append({
+                "role": "user",
+                "content": str(user_text)
+            })
+            self.messages.append({
+                "role": "assistant",
+                "content": str(assistant_text)
+            })
+            self._trim_history()
 
     def reset_history(self, keep_system: bool = True):
         """Очищает историю диалога текущей сессии."""
-        if keep_system and self.messages and self.messages[0].get("role") == "system":
-            self.messages = [self.messages[0]]
-        else:
-            self.messages = []
+        with self._lock:
+            if keep_system and self.messages and self.messages[0].get("role") == "system":
+                self.messages = [self.messages[0]]
+            else:
+                self.messages = []
 
     def send_chat(
         self,
@@ -198,18 +205,21 @@ class OllamaClient:
         """
         Отправляет сообщения текущего хода (turn_messages) вместе с историей сообщений.
         """
-        messages = self.messages + turn_messages
+        with self._lock:
+            messages = self.messages + turn_messages
         return self.send_chat(messages, tools=tools)
 
     def commit_turn(self, turn_messages):
         """
         Атомарно фиксирует завершённый диалоговый ход в истории сообщений.
         """
-        self.messages.extend(turn_messages)
-        self._trim_history()
+        with self._lock:
+            self.messages.extend(turn_messages)
+            self._trim_history()
 
     def ask(self, user_message, add_to_history=True, tools=None, images=None, model: Optional[str] = None):
-        request_messages = self.messages.copy()
+        with self._lock:
+            request_messages = self.messages.copy()
 
         outgoing_msg: Dict[str, Any] = {
             "role": "user",
@@ -231,6 +241,22 @@ class OllamaClient:
 
         if tools is None:
             if add_to_history:
+                with self._lock:
+                    self.messages.append({
+                        "role": "user",
+                        "content": user_message
+                    })
+
+                    self.messages.append({
+                        "role": "assistant",
+                        "content": answer
+                    })
+                    self._trim_history()
+
+            return answer
+
+        if add_to_history and not tool_calls:
+            with self._lock:
                 self.messages.append({
                     "role": "user",
                     "content": user_message
@@ -241,19 +267,5 @@ class OllamaClient:
                     "content": answer
                 })
                 self._trim_history()
-
-            return answer
-
-        if add_to_history and not tool_calls:
-            self.messages.append({
-                "role": "user",
-                "content": user_message
-            })
-
-            self.messages.append({
-                "role": "assistant",
-                "content": answer
-            })
-            self._trim_history()
 
         return result

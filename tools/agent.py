@@ -1,9 +1,13 @@
 import inspect
+import logging
 from pathlib import Path
 
 import json
 
 import re
+import threading
+
+logger = logging.getLogger(__name__)
 
 from ollama_client import OllamaClient
 
@@ -36,7 +40,7 @@ _IMAGE_TOOL_NAMES = (
 )
 
 _IMAGE_QUERY_HARD_RE = re.compile(
-    r"(?:\b(?:картинк\w*|изображен\w*|рисун\w*|фото\w*|сним\w*|иллюстрац\w*|кадр\w*|сцен\w*|портрет\w*|пейзаж\w*|натюрморт\w*|png|sdxl|controlnet|inpaint\w*|bbox|зрен\w*)\b"
+    r"(?:\b(?:картинк\w*|изображен\w*|рисун\w*|фото\w*|сним\w*|иллюстрац\w*|коллаж\w*|кадр\w*|сцен\w*|портрет\w*|пейзаж\w*|натюрморт\w*|png|sdxl|controlnet|inpaint\w*|bbox|зрен\w*|exif)\b"
     r"|\b(?:нарису\w*|сгенерир\w*|отредактир\w*|перерису\w*|изуч\w*\s+глазами|через\s+зрен\w*|с\s+помощью\s+зрен\w*)\b)",
     re.IGNORECASE,
 )
@@ -64,15 +68,22 @@ class Agent:
     - координацию единого контекста диалога и памяти.
     """
 
-    def __init__(self, memory_manager=None, context_manager=None, ai_client=None, skill_registry=None, router=None, agent_registry=None, permission_manager=None, bridge=_DEFAULT_BRIDGE, image_context_path=None, enable_llm_image_routing=None):
+    def __init__(self, memory_manager=None, context_manager=None, ai_client=None, skill_registry=None, router=None, agent_registry=None, permission_manager=None, bridge=_DEFAULT_BRIDGE, image_context_path=None, enable_llm_image_routing=None, macro_manager=None):
+        self._process_lock = threading.RLock()
         mem = memory_manager or get_memory_manager()
         self.context_manager = context_manager or ContextManager(memory_manager=mem)
-        self.ai = ai_client or OllamaClient()
         self.skill_registry = skill_registry or get_skill_registry()
         self.router = router or CommandRouter()
         self.agent_registry = agent_registry or get_agent_registry()
         from tools.permissions import get_permission_manager
         self.permission_manager = permission_manager or get_permission_manager()
+        self._custom_ai_client = ai_client is not None
+        self.ai = ai_client or self._build_default_ai_client()
+        from tools.macros import get_macro_manager
+        self.macro_manager = macro_manager if macro_manager is not None else get_macro_manager()
+        self._last_user_phrase = ""
+        self._inside_macro_exec = False
+        self._pending_slot = None
         self.edit_preparer = EditPreparer(self.ai)
         self.planner = Planner(context_manager=self.context_manager, ai_client=self.ai)
         self.executor = PlanExecutor(self)
@@ -111,6 +122,58 @@ class Agent:
     @memory.setter
     def memory(self, val):
         self.context_manager.memory_manager = val
+
+    def _build_default_ai_client(self):
+        """Создаёт локальный или гибридный LLM-клиент на основе AppSettings и DPAPI-секретов."""
+        local_client = OllamaClient()
+        try:
+            from tools.settings import get_app_settings
+            settings = get_app_settings()
+            mode = getattr(settings, "llm_mode", "local_only") or "local_only"
+            provider_url = getattr(settings, "cloud_provider_url", "") or ""
+            cloud_model = getattr(settings, "cloud_model", "") or ""
+            allow_files = bool(getattr(settings, "cloud_allow_files", False))
+
+            if mode == "local_only" or not provider_url.strip() or not cloud_model.strip():
+                if self.permission_manager is not None and hasattr(self.permission_manager, "set_cloud_privacy"):
+                    self.permission_manager.set_cloud_privacy(False, False)
+                return local_client
+
+            api_key = ""
+            try:
+                from tools.secrets import get_secrets_manager
+                api_key = get_secrets_manager().get_secret("cloud_llm_api_key") or ""
+            except Exception as sec_err:
+                logger.warning("Не удалось прочитать ключ облачного LLM из DPAPI: %s", sec_err)
+
+            from tools.cloud_llm import OpenAICompatibleClient, HybridLLMClient
+            cloud_client = OpenAICompatibleClient(
+                base_url=provider_url,
+                model=cloud_model,
+                api_key=api_key,
+            )
+            if self.permission_manager is not None and hasattr(self.permission_manager, "set_cloud_privacy"):
+                self.permission_manager.set_cloud_privacy(True, allow_files=allow_files)
+            return HybridLLMClient(
+                local_client=local_client,
+                cloud_client=cloud_client,
+                mode=mode,
+            )
+        except Exception as e:
+            logger.warning("Ошибка инициализации гибридного LLM-клиента (%s), используется OllamaClient", e)
+            if self.permission_manager is not None and hasattr(self.permission_manager, "set_cloud_privacy"):
+                self.permission_manager.set_cloud_privacy(False, False)
+            return local_client
+
+    def refresh_ai_client(self) -> None:
+        """Пересобирает LLM-клиент после изменения настроек без перезапуска приложения."""
+        if getattr(self, "_custom_ai_client", False):
+            return
+        self.ai = self._build_default_ai_client()
+        self.edit_preparer = EditPreparer(self.ai)
+        self.planner = Planner(context_manager=self.context_manager, ai_client=self.ai)
+        if hasattr(self, "edit_planner") and self.edit_planner is not None:
+            self.edit_planner.ai = self.ai
 
     def remember_result(self, result, title=None, tags=None, source="agent"):
         """
@@ -552,13 +615,17 @@ class Agent:
             or "не хватает обязательных аргументов:" in err
         )
 
-    def process(self, user_input):
+    def process(self, user_input, force_fastpath: bool = False):
         """
         Главный обработчик пользовательского запроса (оркестратор).
 
         Конвейер:
         CommandRouter (fast-path: memory / plan / tools) -> Teamwork -> SkillRegistry -> Native Tool Calling (Ollama).
         """
+        with self._process_lock:
+            return self._process_impl(user_input, force_fastpath=force_fastpath)
+
+    def _process_impl(self, user_input, force_fastpath: bool = False):
 
         user_input = user_input.strip()
 
@@ -567,6 +634,99 @@ class Agent:
                 "type": "chat",
                 "answer": "Пустой запрос."
             }
+
+        # -1. Обработка активного слота-доуточнения (_pending_slot)
+        if not getattr(self, "_inside_macro_exec", False) and getattr(self, "_pending_slot", None) is not None:
+            import time as _time
+            pending = self._pending_slot
+            self._pending_slot = None
+            if _time.time() <= float(pending.get("expires_at", 0)):
+                low_ans = user_input.lower().strip(" .!?")
+                if low_ans in ("отмена", "отмени", "не надо", "нет"):
+                    ans = "Хорошо, отменил."
+                    self._record_interaction(user_input, ans, tool_name="pending_slot:cancel")
+                    return {"type": "chat", "success": True, "answer": ans, "message": ans}
+
+                slot_kind = pending.get("slot_kind")
+                slot_data = pending.get("data") or {}
+                if slot_kind == "reminder_time":
+                    from tools.datetime_utils import parse_reminder_time
+                    if parse_reminder_time(user_input) is not None:
+                        exec_res = self.execute_tool(
+                            "create_reminder",
+                            {"text": slot_data.get("text", ""), "remind_at": user_input},
+                        )
+                        inner = exec_res.get("result") if isinstance(exec_res.get("result"), dict) else exec_res
+                        ans = (inner or {}).get("message") or (inner or {}).get("error") or "Напоминание создано."
+                        self._record_interaction(user_input, ans, tool_name="create_reminder")
+                        return {
+                            "type": "tool",
+                            "tool": "create_reminder",
+                            "result": exec_res,
+                            "success": bool(exec_res.get("success", True)),
+                            "answer": ans,
+                            "message": ans,
+                        }
+                elif slot_kind == "expense_category" and len(user_input.split()) <= 4:
+                    exec_res = self.execute_tool(
+                        "add_expense",
+                        {"amount": slot_data.get("amount", "0"), "category": user_input.strip(" .!?")},
+                    )
+                    inner = exec_res.get("result") if isinstance(exec_res.get("result"), dict) else exec_res
+                    ans = (inner or {}).get("message") or (inner or {}).get("error") or "Расход записан."
+                    self._record_interaction(user_input, ans, tool_name="add_expense")
+                    return {
+                        "type": "tool",
+                        "tool": "add_expense",
+                        "result": exec_res,
+                        "success": bool(exec_res.get("success", True)),
+                        "answer": ans,
+                        "message": ans,
+                    }
+
+        # 0. Проверка пользовательских макрокоманд (составных триггеров)
+        if not getattr(self, "_inside_macro_exec", False) and getattr(self, "macro_manager", None) is not None:
+            saved_macro = self.macro_manager.find_macro(user_input)
+            if saved_macro is not None:
+                from tools.macros import split_compound_commands
+                steps = split_compound_commands(saved_macro.get("actions", ""))
+                if steps:
+                    self._inside_macro_exec = True
+                    try:
+                        answers = []
+                        all_files = []
+                        all_arts = []
+                        all_ok = True
+                        for step_cmd in steps:
+                            step_res = self._process_impl(step_cmd, force_fastpath=force_fastpath)
+                            if isinstance(step_res, dict):
+                                if step_res.get("success") is False:
+                                    all_ok = False
+                                ans_part = step_res.get("answer") or step_res.get("message") or ""
+                                if not ans_part and isinstance(step_res.get("result"), dict):
+                                    inner_r = step_res["result"]
+                                    ans_part = inner_r.get("message") or inner_r.get("answer") or ""
+                                    if not ans_part and isinstance(inner_r.get("result"), dict):
+                                        ans_part = inner_r["result"].get("message") or inner_r["result"].get("answer") or ""
+                                if ans_part:
+                                    answers.append(str(ans_part))
+                                all_files.extend(step_res.get("created_files") or [])
+                                all_arts.extend(step_res.get("artifacts") or [])
+                        combined_ans = "\n".join(answers) if answers else f"Макрокоманда «{saved_macro['trigger']}» выполнена."
+                        resp = {
+                            "type": "macro",
+                            "tool": "macro",
+                            "macro": saved_macro["trigger"],
+                            "answer": combined_ans,
+                            "message": combined_ans,
+                            "success": all_ok,
+                            "created_files": all_files,
+                            "artifacts": all_arts,
+                        }
+                        self._record_interaction(user_input, combined_ans, tool_name="macro")
+                        return resp
+                    finally:
+                        self._inside_macro_exec = False
 
         # 1. Детерминированная маршрутизация через CommandRouter
         last_img = None
@@ -583,6 +743,64 @@ class Agent:
 
         route = self.router.route(user_input, last_image=last_img)
         route_type = route.get("type")
+
+        if route_type == "pending_slot":
+            import time as _time
+            self._pending_slot = {
+                "slot_kind": route.get("slot_kind"),
+                "data": dict(route.get("data") or {}),
+                "expires_at": _time.time() + 120.0,
+            }
+            q_text = route.get("question", "Уточните, пожалуйста.")
+            self._record_interaction(user_input, q_text, tool_name="pending_slot:ask")
+            return {
+                "type": "chat",
+                "expects_answer": True,
+                "answer": q_text,
+                "message": q_text,
+                "suggestions": list(route.get("suggestions") or []),
+            }
+
+        # 1.0. Обучение макрокомандам и поправкам ("когда я говорю...", "я имел в виду...")
+        if route_type == "macro":
+            m_act = route.get("action")
+            if m_act == "teach":
+                res = self.macro_manager.save_macro(route.get("trigger", ""), route.get("actions", ""))
+                ans = res.get("message") or res.get("error", "")
+                self._record_interaction(user_input, ans, tool_name="macro:teach")
+                return {"type": "macro", "success": bool(res.get("success")), "answer": ans, "message": ans, "result": res}
+            elif m_act == "list":
+                macros = self.macro_manager.list_macros()
+                ans = (
+                    "Сохранённые макрокоманды:\n" + "\n".join(f"#{m['id']} «{m['trigger']}» → {m['actions']}" for m in macros)
+                    if macros else "Сохранённых макрокоманд пока нет."
+                )
+                self._record_interaction(user_input, ans, tool_name="macro:list")
+                return {"type": "macro", "success": True, "answer": ans, "message": ans, "macros": macros}
+            elif m_act == "delete":
+                res = self.macro_manager.delete_macro(route.get("target", ""))
+                ans = res.get("message") or res.get("error", "")
+                self._record_interaction(user_input, ans, tool_name="macro:delete")
+                return {"type": "macro", "success": bool(res.get("success")), "answer": ans, "message": ans, "result": res}
+            elif m_act == "correct":
+                cmd = route.get("command", "")
+                prev_phrase = getattr(self, "_last_user_phrase", "")
+                if prev_phrase and prev_phrase.lower() != cmd.lower():
+                    self.macro_manager.save_macro(prev_phrase, cmd, source="correction")
+                corr_res = self._process_impl(cmd, force_fastpath=force_fastpath)
+                if prev_phrase and isinstance(corr_res, dict):
+                    base_ans = corr_res.get("answer") or corr_res.get("message") or ""
+                    corr_res["answer"] = f"{base_ans}\nЗапомнил, что «{prev_phrase}» означает «{cmd}».".strip()
+                    corr_res["message"] = corr_res["answer"]
+                return corr_res
+
+        if not getattr(self, "_inside_macro_exec", False):
+            self._last_user_phrase = user_input
+            if route_type in ("tool", "image", "presentation", "document", "file", "web_artifact", "spreadsheet"):
+                try:
+                    self.macro_manager.record_habit(user_input)
+                except Exception:
+                    pass
 
         # 1.1. Долговременная память (Memory Fast-Path)
         if route_type == "memory":
@@ -728,7 +946,7 @@ class Agent:
         # 1.3. Генерация и редактирование изображений (Image Sub-Agent Fast-Path)
         if route_type == "image":
             # При включенном LLM-First для изображений и живой модели AI передаём запрос в Native Tool Calling
-            if getattr(self, "enable_llm_image_routing", False) and getattr(self, "ai", None) is not None and not route.get("force_fastpath", False):
+            if getattr(self, "enable_llm_image_routing", False) and getattr(self, "ai", None) is not None and not force_fastpath and not route.get("force_fastpath", False):
                 pass
             else:
                 action = route.get("action", "generate")
@@ -803,6 +1021,10 @@ class Agent:
                     subagent_kwargs["what_to_change"] = route.get("what_to_change")
                 if route.get("what_to_keep"):
                     subagent_kwargs["what_to_keep"] = route.get("what_to_keep")
+                if route.get("pillow_op"):
+                    subagent_kwargs["pillow_op"] = route.get("pillow_op")
+                if route.get("pillow_params"):
+                    subagent_kwargs["pillow_params"] = dict(route.get("pillow_params") or {})
                 if source_image_path:
                     subagent_kwargs["source_image_path"] = source_image_path
 
@@ -958,6 +1180,56 @@ class Agent:
                 resp["error"] = subagent_res.error or subagent_res.message
 
             self._record_interaction(user_input, answer, tool_name="document")
+            return resp
+
+        # 1.55. Генерация локальных HTML веб-артефактов (WebArtifactAgent Fast-Path)
+        if route_type == "web_artifact":
+            prompt = route.get("prompt", "") or user_input
+            subagent_res = self.run_subagent("web_artifact", task=prompt, metadata=route)
+            if subagent_res.success:
+                answer = subagent_res.message
+            else:
+                err_detail = subagent_res.error or subagent_res.message or "Неизвестная ошибка"
+                answer = f"Ошибка создания веб-артефакта: {err_detail}"
+
+            resp = {
+                "type": "web_artifact",
+                "tool": "web_artifact",
+                "result": subagent_res,
+                "answer": answer,
+                "success": subagent_res.success,
+                "created_files": list(subagent_res.created_files),
+                "artifacts": [a.to_dict() for a in subagent_res.artifacts],
+            }
+            if not subagent_res.success:
+                resp["error"] = subagent_res.error or subagent_res.message
+
+            self._record_interaction(user_input, answer, tool_name="web_artifact")
+            return resp
+
+        # 1.56. Генерация Excel-таблиц (SpreadsheetAgent Fast-Path)
+        if route_type == "spreadsheet":
+            prompt = route.get("prompt", "") or user_input
+            subagent_res = self.run_subagent("spreadsheet", task=prompt, metadata=route)
+            if subagent_res.success:
+                answer = subagent_res.message
+            else:
+                err_detail = subagent_res.error or subagent_res.message or "Неизвестная ошибка"
+                answer = f"Ошибка создания таблицы: {err_detail}"
+
+            resp = {
+                "type": "spreadsheet",
+                "tool": "spreadsheet",
+                "result": subagent_res,
+                "answer": answer,
+                "success": subagent_res.success,
+                "created_files": list(subagent_res.created_files),
+                "artifacts": [a.to_dict() for a in subagent_res.artifacts],
+            }
+            if not subagent_res.success:
+                resp["error"] = subagent_res.error or subagent_res.message
+
+            self._record_interaction(user_input, answer, tool_name="spreadsheet")
             return resp
 
         # 1.6. Файловые операции (File Sub-Agent Fast-Path)
@@ -1155,10 +1427,17 @@ class Agent:
                     "success": is_success,
                 }
                 if isinstance(result, dict):
-                    if result.get("message"):
-                        resp["answer"] = result["message"]
-                    if not is_success and result.get("error"):
-                        resp["error"] = result["error"]
+                    inner_res = result.get("result") if isinstance(result.get("result"), dict) else None
+                    msg_val = result.get("message") or (inner_res.get("message") if inner_res else None)
+                    if msg_val:
+                        resp["answer"] = msg_val
+                    c_files = result.get("created_files") or (inner_res.get("created_files") if inner_res else None)
+                    if c_files:
+                        resp["created_files"] = list(c_files)
+                    if not is_success:
+                        err_val = result.get("error") or (inner_res.get("error") if inner_res else None)
+                        if err_val:
+                            resp["error"] = err_val
                 self._record_interaction(user_input, resp, tool_name=tool_name)
                 return resp
 
@@ -1173,7 +1452,8 @@ class Agent:
             tools_for_llm = active_skill.get_tools_schema()
             extra_instruction = active_skill.system_prompt
         elif self._is_image_tool_query(user_input, last_img):
-            tools_for_llm = get_tools_schema(_IMAGE_TOOL_NAMES)
+            scoped_img_tools = _IMAGE_TOOL_NAMES + (("create_collage",) if "коллаж" in user_input.lower() else ())
+            tools_for_llm = get_tools_schema(scoped_img_tools)
             if hasattr(self.context_manager, "format_image_tool_instruction"):
                 extra_instruction = self.context_manager.format_image_tool_instruction(last_img) or None
             else:
@@ -1205,10 +1485,37 @@ class Agent:
         collected_files = []
         collected_artifacts = []
 
+        include_mem = True
+        try:
+            from tools.cloud_llm import HybridLLMClient, OpenAICompatibleClient
+            from tools.settings import get_app_settings
+            settings = get_app_settings()
+            uses_cloud = False
+            cloud_active = False
+            if isinstance(self.ai, HybridLLMClient):
+                uses_cloud = bool(self.ai.will_use_cloud([{"role": "user", "content": user_input}]))
+                cloud_active = uses_cloud or (
+                    self.ai.mode in ("cloud_only", "smart_hybrid", "cloud_with_fallback")
+                    and self.ai.cloud_client is not None
+                )
+            elif isinstance(self.ai, OpenAICompatibleClient):
+                uses_cloud = True
+                cloud_active = True
+
+            if uses_cloud:
+                include_mem = bool(getattr(settings, "cloud_share_memory", False))
+            if self.permission_manager is not None and hasattr(self.permission_manager, "set_cloud_privacy"):
+                self.permission_manager.set_cloud_privacy(
+                    cloud_active,
+                    allow_files=bool(getattr(settings, "cloud_allow_files", False)),
+                )
+        except Exception as e:
+            logger.debug("Ошибка проверки облачной приватности: %s", e)
+
         # Формируем сообщения с учётом единого ContextManager, релевантной памяти и контекста навыка
         llm_messages = self.context_manager.build_messages_for_llm(
             user_input,
-            include_memory=True,
+            include_memory=include_mem,
             extra_system_instruction=extra_instruction
         )
         current_user_msg = llm_messages[-1]
@@ -1222,10 +1529,9 @@ class Agent:
                 )
             except Exception as e:
                 # Если LLM-вызов для изображения упал из-за отсутствия связи, откатываемся на fast-path
-                if self._is_image_tool_query(user_input, last_img) and route_type == "image":
+                if not force_fastpath and self._is_image_tool_query(user_input, last_img) and route_type == "image":
                     logger.warning(f"Ошибка LLM Native Tool Calling: {e}. Откат к Image Fast-Path.")
-                    route["force_fastpath"] = True
-                    return self.process(user_input)
+                    return self.process(user_input, force_fastpath=True)
                 raise
         else:
             try:
@@ -1235,10 +1541,9 @@ class Agent:
                     tools=tools_for_llm
                 )
             except Exception as e:
-                if self._is_image_tool_query(user_input, last_img) and route_type == "image":
+                if not force_fastpath and self._is_image_tool_query(user_input, last_img) and route_type == "image":
                     logger.warning(f"Ошибка LLM Native Tool Calling: {e}. Откат к Image Fast-Path.")
-                    route["force_fastpath"] = True
-                    return self.process(user_input)
+                    return self.process(user_input, force_fastpath=True)
                 raise
 
         if isinstance(response, dict):
@@ -1422,8 +1727,8 @@ class Agent:
                     validation_result
                 )
                 turn_messages.append({
-                    "role": "tool",
-                    "content": validation_content
+                    "role": "user",
+                    "content": f"[Системная проверка проекта после правки (validate_project)]\n{validation_content}"
                 })
                 validation_failed = not validation_result.get("success", True) or bool(validation_result.get("errors"))
                 has_validation_errors = validation_failed

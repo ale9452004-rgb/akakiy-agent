@@ -26,261 +26,31 @@ import requests
 
 from config import PROJECT_PATH
 from tools.agents.base import SubAgent
+from tools.agents.comfyui_client import (
+    ComfyUIClient,
+    RESOLUTION_PRESETS,
+    safe_validate_resolution,
+    safe_validate_count,
+    normalize_mask_bbox,
+    generate_feathered_mask_png,
+)
 from tools.agents.context import AgentContext
+from tools.agents.image_workflows import (
+    ImageWorkflowMixin,
+    DEFAULT_CHECKPOINT,
+    DEFAULT_NEGATIVE_PROMPT,
+    DEFAULT_WIDTH,
+    DEFAULT_HEIGHT,
+    DEFAULT_STEPS,
+    DEFAULT_CFG,
+    DEFAULT_SAMPLER,
+    DEFAULT_SCHEDULER,
+)
 from tools.agents.result import AgentResult
 from tools.vram import VRAMManager, get_vram_manager
 
 
-class ComfyUIClient:
-    """
-    Легковесный HTTP-клиент для взаимодействия с локальным ComfyUI Worker.
-    """
-
-    def __init__(self, base_url: str = "http://127.0.0.1:8188", timeout: int = 60):
-        self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
-
-    def is_available(self) -> bool:
-        """Проверяет доступность ComfyUI сервера."""
-        try:
-            resp = requests.get(f"{self.base_url}/system_stats", timeout=3)
-            return resp.status_code == 200
-        except Exception:
-            return False
-
-    def queue_prompt(self, workflow: Dict[str, Any], client_id: Optional[str] = None) -> Dict[str, Any]:
-        """
-        Отправляет JSON workflow в очередь генерации ComfyUI (/prompt).
-        Возвращает ответ сервера с prompt_id.
-        """
-        payload: Dict[str, Any] = {"prompt": workflow}
-        if client_id:
-            payload["client_id"] = client_id
-
-        resp = requests.post(
-            f"{self.base_url}/prompt",
-            json=payload,
-            timeout=10
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"ComfyUI вернул ошибку при постановке задачи: HTTP {resp.status_code} - {resp.text}"
-            )
-        return resp.json()
-
-    def get_history(self, prompt_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Получает статус и результаты выполнения задачи (/history/{prompt_id}).
-        """
-        resp = requests.get(
-            f"{self.base_url}/history/{prompt_id}",
-            timeout=5
-        )
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        return data.get(prompt_id)
-
-    def view_image(self, filename: str, subfolder: str = "", folder_type: str = "output") -> bytes:
-        """
-        Скачивает сгенерированное изображение через эндпоинт /view.
-        """
-        params = {
-            "filename": filename,
-            "subfolder": subfolder,
-            "type": folder_type
-        }
-        resp = requests.get(
-            f"{self.base_url}/view",
-            params=params,
-            timeout=15
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"Не удалось загрузить изображение через /view: HTTP {resp.status_code}"
-            )
-        return resp.content
-
-    def free_memory(self) -> bool:
-        """
-        Запрашивает освобождение VRAM в ComfyUI (/free).
-        """
-        try:
-            resp = requests.post(
-                f"{self.base_url}/free",
-                json={"unload_models": True, "free_memory": True},
-                timeout=5
-            )
-            return resp.status_code == 200
-        except Exception:
-            return False
-
-
-RESOLUTION_PRESETS: Dict[str, Tuple[int, int]] = {
-    "square": (1024, 1024),
-    "квадрат": (1024, 1024),
-    "квадратное": (1024, 1024),
-    "квадратный": (1024, 1024),
-    "1:1": (1024, 1024),
-    "landscape": (1216, 832),
-    "широкое": (1216, 832),
-    "широкий": (1216, 832),
-    "горизонтальное": (1216, 832),
-    "горизонтальный": (1216, 832),
-    "альбомное": (1216, 832),
-    "пейзажное": (1216, 832),
-    "16:9": (1344, 768),
-    "portrait": (832, 1216),
-    "вертикальное": (832, 1216),
-    "вертикальный": (832, 1216),
-    "портретное": (832, 1216),
-    "портретный": (832, 1216),
-    "9:16": (768, 1344),
-}
-
-
-def safe_validate_resolution(width: Any, height: Any) -> Tuple[int, int]:
-    """
-    Безопасно валидирует и нормализует разрешение для SDXL на 8 GB VRAM:
-    - минимальный размер стороны: 512 px
-    - максимальный размер стороны: 1536 px
-    - масштабирует при превышении ~1.35 MP с сохранением соотношения сторон
-    - округляет до ближайшего кратного 64 (требование VAE SDXL)
-    """
-    try:
-        w = int(width)
-        h = int(height)
-    except (ValueError, TypeError):
-        return 1024, 1024
-
-    if w <= 0:
-        w = 1024
-    if h <= 0:
-        h = 1024
-
-    MAX_PIXELS = 1344 * 768  # ~1.03 MP
-    total = w * h
-    if total > 1_350_000:
-        scale = (MAX_PIXELS / total) ** 0.5
-        w = int(w * scale)
-        h = int(h * scale)
-
-    w = max(512, min(1536, round(w / 64) * 64))
-    h = max(512, min(1536, round(h / 64) * 64))
-
-    return w, h
-
-
-def safe_validate_count(count: Any) -> int:
-    """Безопасно валидирует количество изображений (1..4) для защиты от OOM и таймаутов."""
-    try:
-        c = int(count)
-    except (ValueError, TypeError):
-        c = 1
-    return max(1, min(4, c))
-
-
-def normalize_mask_bbox(
-    raw_bbox: Any,
-    img_width: Optional[int] = None,
-    img_height: Optional[int] = None,
-) -> Optional[Tuple[float, float, float, float]]:
-    """
-    Валидирует и нормализует прямоугольник маски в (left, top, right, bottom) в [0.0, 1.0].
-    Поддерживает как нормализованные значения (0..1), так и пиксельные / 0..1000 координаты.
-    """
-    if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
-        return None
-    try:
-        vals = [float(v) for v in raw_bbox]
-    except (TypeError, ValueError):
-        return None
-    if any(not math.isfinite(v) for v in vals):
-        return None
-
-    x1, y1, x2, y2 = vals
-    max_v = max(abs(x1), abs(y1), abs(x2), abs(y2))
-    if max_v > 1.5:
-        if img_width and img_height and img_width > 0 and img_height > 0:
-            x1 /= float(img_width)
-            x2 /= float(img_width)
-            y1 /= float(img_height)
-            y2 /= float(img_height)
-        elif max_v <= 1000.0:
-            x1 /= 1000.0
-            y1 /= 1000.0
-            x2 /= 1000.0
-            y2 /= 1000.0
-
-    x1 = max(0.0, min(1.0, x1))
-    y1 = max(0.0, min(1.0, y1))
-    x2 = max(0.0, min(1.0, x2))
-    y2 = max(0.0, min(1.0, y2))
-
-    left, right = (x1, x2) if x1 <= x2 else (x2, x1)
-    top, bottom = (y1, y2) if y1 <= y2 else (y2, y1)
-    if (right - left) < 0.01 or (bottom - top) < 0.01:
-        return None
-
-    return (left, top, right, bottom)
-
-
-def generate_feathered_mask_png(
-    source_image_path: str,
-    mask_bbox: Any,
-    output_path: Path,
-    fallback_width: int = 1024,
-    fallback_height: int = 1024,
-    feather: int = 16,
-    invert: bool = False,
-) -> Tuple[int, int]:
-    """
-    Создаёт PNG-маску с мягким размытием краёв (GaussianBlur).
-    Если invert=False: белый (255) внутри bbox — область правки, чёрный (0) снаружи — сохраняется.
-    Если invert=True: чёрный (0) внутри bbox — защищённый объект, белый (255) снаружи — область перерисовки (например, замена фона).
-    """
-    from PIL import Image, ImageDraw, ImageFilter
-
-    img_w, img_h = int(fallback_width or 1024), int(fallback_height or 1024)
-    try:
-        with Image.open(source_image_path) as src_im:
-            if src_im.size[0] > 0 and src_im.size[1] > 0:
-                img_w, img_h = int(src_im.size[0]), int(src_im.size[1])
-    except Exception:
-        pass
-
-    norm = normalize_mask_bbox(mask_bbox, img_width=img_w, img_height=img_h)
-    if norm is None:
-        raise ValueError(
-            "Некорректный формат mask_bbox: ожидается список из 4 чисел [x1, y1, x2, y2]."
-        )
-
-    x1, y1, x2, y2 = norm
-    px1 = max(0, min(img_w - 1, int(round(x1 * img_w))))
-    py1 = max(0, min(img_h - 1, int(round(y1 * img_h))))
-    px2 = max(px1 + 1, min(img_w, int(round(x2 * img_w))))
-    py2 = max(py1 + 1, min(img_h, int(round(y2 * img_h))))
-
-    bg_color = 255 if invert else 0
-    fg_color = 0 if invert else 255
-    mask_img = Image.new("L", (img_w, img_h), bg_color)
-    draw = ImageDraw.Draw(mask_img)
-    draw.rectangle([px1, py1, px2, py2], fill=fg_color)
-
-    try:
-        blur_radius = max(0.0, min(128.0, float(feather)))
-    except (TypeError, ValueError):
-        blur_radius = 16.0
-    if blur_radius > 0:
-        mask_img = mask_img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    # Сохраняем в RGB, чтобы ComfyUI LoadImageMask(channel="red") однозначно читал маску
-    mask_img.convert("RGB").save(str(output_path), format="PNG")
-    return img_w, img_h
-
-
-class ImageAgent(SubAgent):
+class ImageAgent(ImageWorkflowMixin, SubAgent):
     """
     Специализированный SubAgent генерации изображений через локальный ComfyUI Worker.
     """
@@ -289,14 +59,14 @@ class ImageAgent(SubAgent):
     description: str = "Специализированный sub-agent для генерации изображений через локальный ComfyUI Worker."
     capabilities: List[str] = ["image_generation", "sdxl_lightning", "text_to_image"]
 
-    DEFAULT_CHECKPOINT = "sdxl_lightning_4step.safetensors"
-    DEFAULT_NEGATIVE_PROMPT = "blurry, low quality, distorted, bad anatomy, ugly, watermark, signature"
-    DEFAULT_WIDTH = 1024
-    DEFAULT_HEIGHT = 1024
-    DEFAULT_STEPS = 4
-    DEFAULT_CFG = 1.5
-    DEFAULT_SAMPLER = "euler"
-    DEFAULT_SCHEDULER = "sgm_uniform"
+    DEFAULT_CHECKPOINT = DEFAULT_CHECKPOINT
+    DEFAULT_NEGATIVE_PROMPT = DEFAULT_NEGATIVE_PROMPT
+    DEFAULT_WIDTH = DEFAULT_WIDTH
+    DEFAULT_HEIGHT = DEFAULT_HEIGHT
+    DEFAULT_STEPS = DEFAULT_STEPS
+    DEFAULT_CFG = DEFAULT_CFG
+    DEFAULT_SAMPLER = DEFAULT_SAMPLER
+    DEFAULT_SCHEDULER = DEFAULT_SCHEDULER
     DEFAULT_TIMEOUT = 60
 
     def __init__(
@@ -321,502 +91,6 @@ class ImageAgent(SubAgent):
         self.output_dir = Path(output_dir) if output_dir else (PROJECT_PATH / "data" / "generated" / "images")
         self.client = ComfyUIClient(base_url=self.base_url, timeout=self.timeout)
         self.vram_manager = vram_manager or get_vram_manager()
-
-    def build_workflow(
-        self,
-        prompt: str,
-        negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
-        seed: Optional[int] = None,
-        width: int = DEFAULT_WIDTH,
-        height: int = DEFAULT_HEIGHT,
-        steps: int = DEFAULT_STEPS,
-        cfg: float = DEFAULT_CFG,
-        sampler: str = DEFAULT_SAMPLER,
-        scheduler: str = DEFAULT_SCHEDULER,
-        checkpoint: str = DEFAULT_CHECKPOINT
-    ) -> Dict[str, Any]:
-        """
-        Формирует минимальный стандартный JSON-граф для SDXL-Lightning 4-step.
-        """
-        if seed is None:
-            seed = random.randint(1, 2**32 - 1)
-
-        return {
-            "1": {
-                "inputs": {
-                    "ckpt_name": checkpoint
-                },
-                "class_type": "CheckpointLoaderSimple"
-            },
-            "2": {
-                "inputs": {
-                    "text": prompt,
-                    "clip": ["1", 1]
-                },
-                "class_type": "CLIPTextEncode"
-            },
-            "3": {
-                "inputs": {
-                    "text": negative_prompt,
-                    "clip": ["1", 1]
-                },
-                "class_type": "CLIPTextEncode"
-            },
-            "4": {
-                "inputs": {
-                    "width": width,
-                    "height": height,
-                    "batch_size": 1
-                },
-                "class_type": "EmptyLatentImage"
-            },
-            "5": {
-                "inputs": {
-                    "seed": seed,
-                    "steps": steps,
-                    "cfg": cfg,
-                    "sampler_name": sampler,
-                    "scheduler": scheduler,
-                    "denoise": 1.0,
-                    "model": ["1", 0],
-                    "positive": ["2", 0],
-                    "negative": ["3", 0],
-                    "latent_image": ["4", 0]
-                },
-                "class_type": "KSampler"
-            },
-            "6": {
-                "inputs": {
-                    "samples": ["5", 0],
-                    "vae": ["1", 2]
-                },
-                "class_type": "VAEDecode"
-            },
-            "7": {
-                "inputs": {
-                    "filename_prefix": "Akakiy_ImageAgent",
-                    "images": ["6", 0]
-                },
-                "class_type": "SaveImage"
-            }
-        }
-
-    def get_available_models(self) -> Dict[str, List[str]]:
-        """
-        Возвращает словарь реально установленных в ComfyUI моделей по категориям.
-        """
-        models_root = PROJECT_PATH / "workers" / "comfyui" / "models"
-        res: Dict[str, List[str]] = {
-            "checkpoints": [],
-            "controlnet": [],
-            "inpaint": [],
-            "loras": []
-        }
-        if not models_root.exists():
-            return res
-
-        for category, key in [
-            ("checkpoints", "checkpoints"),
-            ("controlnet", "controlnet"),
-            ("loras", "loras"),
-        ]:
-            cat_dir = models_root / category
-            if cat_dir.is_dir():
-                for f in cat_dir.iterdir():
-                    if f.is_file() and not f.name.startswith("put_"):
-                        res[key].append(f.name)
-
-        return res
-
-    def has_controlnet_openpose(self) -> bool:
-        """Проверяет наличие установленной модели ControlNet OpenPose/DWPose для SDXL."""
-        return self.find_controlnet_model("openpose") is not None
-
-    def has_controlnet_canny(self) -> bool:
-        """Проверяет наличие установленной модели ControlNet Canny для SDXL."""
-        return self.find_controlnet_model("canny") is not None
-
-    def find_controlnet_model(self, control_type: str) -> Optional[str]:
-        """Возвращает имя файла установленной модели ControlNet заданного типа (или None)."""
-        ct = str(control_type or "").strip().lower()
-        if not ct:
-            return None
-
-        if any(k in ct for k in ("openpose", "pose", "dwpose")):
-            terms = ("openpose", "pose", "dwpose")
-        elif "canny" in ct:
-            terms = ("canny",)
-        elif "depth" in ct:
-            terms = ("depth",)
-        elif any(k in ct for k in ("softedge", "hed", "scribble")):
-            terms = ("softedge", "hed", "scribble")
-        else:
-            terms = (ct,)
-
-        models = self.get_available_models()
-        for f in models.get("controlnet", []):
-            name_lower = f.lower()
-            if any(term in name_lower for term in terms):
-                return f
-        return None
-
-    def get_inpaint_checkpoint(self) -> Optional[str]:
-        """Возвращает имя установленного Inpaint checkpoint (если есть)."""
-        models = self.get_available_models()
-        for f in models.get("checkpoints", []):
-            if "inpaint" in f.lower():
-                return f
-        return None
-
-    def has_inpaint_model(self) -> bool:
-        """Проверяет наличие специализированной Inpaint-модели."""
-        models = self.get_available_models()
-        for cat in ("checkpoints", "controlnet"):
-            for f in models.get(cat, []):
-                if "inpaint" in f.lower():
-                    return True
-        return False
-
-    def build_img2img_workflow(
-        self,
-        input_image_name: str,
-        prompt: str,
-        negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
-        seed: Optional[int] = None,
-        denoise: float = 0.65,
-        steps: int = DEFAULT_STEPS,
-        cfg: float = DEFAULT_CFG,
-        sampler: str = DEFAULT_SAMPLER,
-        scheduler: str = DEFAULT_SCHEDULER,
-        checkpoint: str = DEFAULT_CHECKPOINT
-    ) -> Dict[str, Any]:
-        """
-        Формирует стандартный JSON-граф img2img для SDXL-Lightning 4-step:
-        LoadImage -> VAEEncode -> KSampler (denoise) -> VAEDecode -> SaveImage.
-        """
-        if seed is None:
-            seed = random.randint(1, 2**32 - 1)
-
-        denoise = max(0.1, min(1.0, float(denoise)))
-
-        return {
-            "1": {
-                "inputs": {
-                    "ckpt_name": checkpoint
-                },
-                "class_type": "CheckpointLoaderSimple"
-            },
-            "2": {
-                "inputs": {
-                    "text": prompt,
-                    "clip": ["1", 1]
-                },
-                "class_type": "CLIPTextEncode"
-            },
-            "3": {
-                "inputs": {
-                    "text": negative_prompt,
-                    "clip": ["1", 1]
-                },
-                "class_type": "CLIPTextEncode"
-            },
-            "4": {
-                "inputs": {
-                    "image": input_image_name
-                },
-                "class_type": "LoadImage"
-            },
-            "5": {
-                "inputs": {
-                    "pixels": ["4", 0],
-                    "vae": ["1", 2]
-                },
-                "class_type": "VAEEncode"
-            },
-            "6": {
-                "inputs": {
-                    "seed": seed,
-                    "steps": steps,
-                    "cfg": cfg,
-                    "sampler_name": sampler,
-                    "scheduler": scheduler,
-                    "denoise": denoise,
-                    "model": ["1", 0],
-                    "positive": ["2", 0],
-                    "negative": ["3", 0],
-                    "latent_image": ["5", 0]
-                },
-                "class_type": "KSampler"
-            },
-            "7": {
-                "inputs": {
-                    "samples": ["6", 0],
-                    "vae": ["1", 2]
-                },
-                "class_type": "VAEDecode"
-            },
-            "8": {
-                "inputs": {
-                    "filename_prefix": "Akakiy_ImageAgent_Edit",
-                    "images": ["7", 0]
-                },
-                "class_type": "SaveImage"
-            }
-        }
-
-    def build_inpaint_workflow(
-        self,
-        input_image_name: str,
-        mask_image_name: str,
-        prompt: str,
-        negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
-        seed: Optional[int] = None,
-        denoise: float = 0.78,
-        steps: int = DEFAULT_STEPS,
-        cfg: float = DEFAULT_CFG,
-        sampler: str = DEFAULT_SAMPLER,
-        scheduler: str = DEFAULT_SCHEDULER,
-        checkpoint: str = DEFAULT_CHECKPOINT,
-        use_inpaint_conditioning: bool = False,
-    ) -> Dict[str, Any]:
-        """
-        Формирует JSON-граф локального Inpainting:
-        - со стандартным checkpoint (в т.ч. SDXL-Lightning): LoadImageMask + SetLatentNoiseMask;
-        - со специализированной inpaint-моделью: LoadImageMask + InpaintModelConditioning.
-        """
-        if seed is None:
-            seed = random.randint(1, 2**32 - 1)
-
-        denoise = max(0.15, min(1.0, float(denoise)))
-
-        workflow: Dict[str, Any] = {
-            "1": {
-                "inputs": {
-                    "ckpt_name": checkpoint
-                },
-                "class_type": "CheckpointLoaderSimple"
-            },
-            "2": {
-                "inputs": {
-                    "text": prompt,
-                    "clip": ["1", 1]
-                },
-                "class_type": "CLIPTextEncode"
-            },
-            "3": {
-                "inputs": {
-                    "text": negative_prompt,
-                    "clip": ["1", 1]
-                },
-                "class_type": "CLIPTextEncode"
-            },
-            "4": {
-                "inputs": {
-                    "image": input_image_name
-                },
-                "class_type": "LoadImage"
-            },
-            "9": {
-                "inputs": {
-                    "image": mask_image_name,
-                    "channel": "red"
-                },
-                "class_type": "LoadImageMask"
-            },
-        }
-
-        if use_inpaint_conditioning:
-            workflow["10"] = {
-                "inputs": {
-                    "positive": ["2", 0],
-                    "negative": ["3", 0],
-                    "vae": ["1", 2],
-                    "pixels": ["4", 0],
-                    "mask": ["9", 0],
-                    "noise_mask": True,
-                },
-                "class_type": "InpaintModelConditioning"
-            }
-            pos_ref = ["10", 0]
-            neg_ref = ["10", 1]
-            latent_ref = ["10", 2]
-        else:
-            workflow["5"] = {
-                "inputs": {
-                    "pixels": ["4", 0],
-                    "vae": ["1", 2]
-                },
-                "class_type": "VAEEncode"
-            }
-            workflow["10"] = {
-                "inputs": {
-                    "samples": ["5", 0],
-                    "mask": ["9", 0]
-                },
-                "class_type": "SetLatentNoiseMask"
-            }
-            pos_ref = ["2", 0]
-            neg_ref = ["3", 0]
-            latent_ref = ["10", 0]
-
-        workflow["6"] = {
-            "inputs": {
-                "seed": seed,
-                "steps": steps,
-                "cfg": cfg,
-                "sampler_name": sampler,
-                "scheduler": scheduler,
-                "denoise": denoise,
-                "model": ["1", 0],
-                "positive": pos_ref,
-                "negative": neg_ref,
-                "latent_image": latent_ref
-            },
-            "class_type": "KSampler"
-        }
-        workflow["7"] = {
-            "inputs": {
-                "samples": ["6", 0],
-                "vae": ["1", 2]
-            },
-            "class_type": "VAEDecode"
-        }
-        workflow["8"] = {
-            "inputs": {
-                "filename_prefix": "Akakiy_ImageAgent_Inpaint",
-                "images": ["7", 0]
-            },
-            "class_type": "SaveImage"
-        }
-        return workflow
-
-    def build_controlnet_workflow(
-        self,
-        input_image_name: str,
-        controlnet_name: str,
-        prompt: str,
-        negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
-        seed: Optional[int] = None,
-        denoise: float = 0.72,
-        control_type: str = "canny",
-        control_strength: float = 0.8,
-        start_percent: float = 0.0,
-        end_percent: float = 1.0,
-        steps: int = DEFAULT_STEPS,
-        cfg: float = DEFAULT_CFG,
-        sampler: str = DEFAULT_SAMPLER,
-        scheduler: str = DEFAULT_SCHEDULER,
-        checkpoint: str = DEFAULT_CHECKPOINT,
-    ) -> Dict[str, Any]:
-        """
-        Формирует JSON-граф редактирования с ControlNet (Canny / OpenPose / Depth).
-        При control_type='canny' автоматически подключает встроенный препроцессор Canny.
-        """
-        if seed is None:
-            seed = random.randint(1, 2**32 - 1)
-
-        denoise = max(0.15, min(1.0, float(denoise)))
-        control_strength = max(0.0, min(2.0, float(control_strength)))
-        ct = str(control_type or "canny").strip().lower()
-
-        workflow: Dict[str, Any] = {
-            "1": {
-                "inputs": {
-                    "ckpt_name": checkpoint
-                },
-                "class_type": "CheckpointLoaderSimple"
-            },
-            "2": {
-                "inputs": {
-                    "text": prompt,
-                    "clip": ["1", 1]
-                },
-                "class_type": "CLIPTextEncode"
-            },
-            "3": {
-                "inputs": {
-                    "text": negative_prompt,
-                    "clip": ["1", 1]
-                },
-                "class_type": "CLIPTextEncode"
-            },
-            "4": {
-                "inputs": {
-                    "image": input_image_name
-                },
-                "class_type": "LoadImage"
-            },
-            "5": {
-                "inputs": {
-                    "pixels": ["4", 0],
-                    "vae": ["1", 2]
-                },
-                "class_type": "VAEEncode"
-            },
-            "9": {
-                "inputs": {
-                    "control_net_name": controlnet_name
-                },
-                "class_type": "ControlNetLoader"
-            },
-        }
-
-        if ct == "canny":
-            workflow["10"] = {
-                "inputs": {
-                    "image": ["4", 0],
-                    "low_threshold": 0.4,
-                    "high_threshold": 0.8,
-                },
-                "class_type": "Canny"
-            }
-            hint_image_ref = ["10", 0]
-        else:
-            hint_image_ref = ["4", 0]
-
-        workflow["11"] = {
-            "inputs": {
-                "positive": ["2", 0],
-                "negative": ["3", 0],
-                "control_net": ["9", 0],
-                "image": hint_image_ref,
-                "strength": control_strength,
-                "start_percent": max(0.0, min(1.0, float(start_percent))),
-                "end_percent": max(0.0, min(1.0, float(end_percent))),
-                "vae": ["1", 2],
-            },
-            "class_type": "ControlNetApplyAdvanced"
-        }
-        workflow["6"] = {
-            "inputs": {
-                "seed": seed,
-                "steps": steps,
-                "cfg": cfg,
-                "sampler_name": sampler,
-                "scheduler": scheduler,
-                "denoise": denoise,
-                "model": ["1", 0],
-                "positive": ["11", 0],
-                "negative": ["11", 1],
-                "latent_image": ["5", 0]
-            },
-            "class_type": "KSampler"
-        }
-        workflow["7"] = {
-            "inputs": {
-                "samples": ["6", 0],
-                "vae": ["1", 2]
-            },
-            "class_type": "VAEDecode"
-        }
-        workflow["8"] = {
-            "inputs": {
-                "filename_prefix": "Akakiy_ImageAgent_ControlNet",
-                "images": ["7", 0]
-            },
-            "class_type": "SaveImage"
-        }
-        return workflow
 
     def _generate_safe_filename(self) -> str:
         """Генерирует безопасное уникальное имя для сохраняемого файла изображения."""
@@ -879,6 +153,17 @@ class ImageAgent(SubAgent):
         normalized_mask_bbox = None
         controlnet_name: Optional[str] = None
         inpaint_checkpoint: Optional[str] = None
+        pillow_op = context.get("pillow_op")
+        pillow_params = dict(context.get("pillow_params") or {})
+        recommended_mode = str(context.get("recommended_mode", "")).strip().lower()
+
+        if action == "collage":
+            return self._run_pillow_fast_path(
+                op="collage",
+                params={"image_paths": context.get("image_paths") or []},
+                source_image_path=None,
+                prompt=prompt,
+            )
 
         if action == "edit":
             if not source_image_path:
@@ -987,6 +272,28 @@ class ImageAgent(SubAgent):
 
             if has_explicit_mask:
                 inpaint_checkpoint = self.get_inpaint_checkpoint()
+
+            # Мгновенный Pillow Fast-Path (без ComfyUI и без выгрузки Ollama из VRAM)
+            if (
+                not has_explicit_mask
+                and not requested_control_type
+                and (edit_type == "pillow" or recommended_mode == "pillow" or pillow_op)
+            ):
+                eff_op = str(pillow_op or "").strip().lower()
+                if not eff_op:
+                    from tools.image_pillow_ops import detect_pillow_operation
+                    hit = detect_pillow_operation(str(context.get("edit_instruction") or prompt))
+                    if hit:
+                        eff_op = hit["op"]
+                        if not pillow_params:
+                            pillow_params = dict(hit.get("params") or {})
+                if eff_op:
+                    return self._run_pillow_fast_path(
+                        op=eff_op,
+                        params=pillow_params,
+                        source_image_path=source_image_path,
+                        prompt=prompt,
+                    )
 
         # 2. Проверка доступности ComfyUI Worker
         if not self.client.is_available():
@@ -1298,14 +605,17 @@ class ImageAgent(SubAgent):
                         pass
 
             # Гарантированное освобождение VRAM через VRAMManager в блоке finally
+            vram_freed_by_manager = False
             if manage_vram and self.vram_manager:
                 try:
                     vram_restore_info = self.vram_manager.restore_after_image_generation()
-                    if not vram_restore_info.get("success"):
+                    if vram_restore_info.get("success"):
+                        vram_freed_by_manager = True
+                    else:
                         cleanup_error = vram_restore_info.get("error", "ComfyUI /free failed")
                 except Exception as e:
                     cleanup_error = str(e)
-            if context.get("auto_free", True):
+            if context.get("auto_free", True) and not vram_freed_by_manager:
                 try:
                     self.client.free_memory()
                 except Exception as e:
@@ -1339,6 +649,8 @@ class ImageAgent(SubAgent):
             else:
                 msg = f"Успешно сгенерировано изображений: {len(saved_target_paths)} ({names})"
 
+        if generation_error is not None:
+            msg += f" (Частичный сбой: {generation_error})"
         if cleanup_error:
             msg += f" (Предупреждение: ошибка освобождения VRAM: {cleanup_error})"
 
@@ -1352,7 +664,8 @@ class ImageAgent(SubAgent):
             "generation_time_sec": round(generation_time, 2),
             "vram_prepare": vram_prepare_info,
             "vram_restore": vram_restore_info,
-            "vram_cleanup_error": cleanup_error
+            "vram_cleanup_error": cleanup_error,
+            "partial_error": generation_error,
         }
         if workflow_data:
             res_data.update(workflow_data)
@@ -1362,3 +675,62 @@ class ImageAgent(SubAgent):
             created_files=[str(p) for p in saved_target_paths],
             data=res_data
         )
+
+    def _run_pillow_fast_path(
+        self,
+        op: str,
+        params: Dict[str, Any],
+        source_image_path: Optional[str],
+        prompt: str,
+    ) -> AgentResult:
+        """Выполняет детерминированную обработку изображения через Pillow без ComfyUI и VRAM."""
+        from PIL import Image as PILImage
+        from tools.image_pillow_ops import apply_pillow_edit
+
+        t_start = time.time()
+        try:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = self._generate_safe_filename()
+            target_path = (self.output_dir / safe_name).resolve()
+            saved_path = apply_pillow_edit(
+                source_image_path=source_image_path or "",
+                op=op,
+                output_path=target_path,
+                params=params,
+            )
+            elapsed = time.time() - t_start
+            file_size = saved_path.stat().st_size if saved_path.exists() else 0
+
+            out_w, out_h = None, None
+            if saved_path.suffix.lower() != ".pdf":
+                try:
+                    with PILImage.open(saved_path) as im:
+                        out_w, out_h = im.size
+                except Exception:
+                    pass
+
+            msg = (
+                f"Коллаж успешно создан (Pillow): {saved_path.name}"
+                if op == "collage"
+                else f"Изображение успешно обработано (Pillow, {op}): {saved_path.name}"
+            )
+            return AgentResult.ok(
+                message=msg,
+                created_files=[str(saved_path)],
+                data={
+                    "prompt": prompt,
+                    "edit_mode": "pillow",
+                    "pillow_op": op,
+                    "pillow_params": dict(params),
+                    "saved_to": [str(saved_path)],
+                    "count": 1,
+                    "width": out_w,
+                    "height": out_h,
+                    "file_size_bytes": file_size,
+                    "generation_time_sec": round(elapsed, 3),
+                },
+            )
+        except Exception as exc:
+            return AgentResult.fail(
+                error=f"Ошибка быстрой обработки изображения (Pillow/{op}): {exc}"
+            )

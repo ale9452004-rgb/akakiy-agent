@@ -47,7 +47,8 @@ class HouseholdManager:
         self.reminders: List[Dict[str, Any]] = []
         self.notes: List[Dict[str, Any]] = []
         self.lists: Dict[str, List[Dict[str, Any]]] = {}
-        self.counters: Dict[str, int] = {"task": 0, "reminder": 0, "note": 0}
+        self.expenses: List[Dict[str, Any]] = []
+        self.counters: Dict[str, int] = {"task": 0, "reminder": 0, "note": 0, "expense": 0}
 
         self._load()
 
@@ -68,7 +69,8 @@ class HouseholdManager:
                 self.reminders = []
                 self.notes = []
                 self.lists = {}
-                self.counters = {"task": 0, "reminder": 0, "note": 0}
+                self.expenses = []
+                self.counters = {"task": 0, "reminder": 0, "note": 0, "expense": 0}
                 return
             try:
                 with open(self.storage_path, "r", encoding="utf-8") as f:
@@ -78,6 +80,7 @@ class HouseholdManager:
                         self.reminders = data.get("reminders", [])
                         self.notes = data.get("notes", [])
                         self.lists = data.get("lists", {})
+                        self.expenses = data.get("expenses", [])
                         self.counters = data.get("counters", {})
                         if not self.tasks:
                             self.counters["task"] = 0
@@ -107,6 +110,7 @@ class HouseholdManager:
                 "reminders": self.reminders,
                 "notes": self.notes,
                 "lists": self.lists,
+                "expenses": self.expenses,
             }
             try:
                 tmp_path = self.storage_path.with_suffix(".tmp")
@@ -569,6 +573,33 @@ class HouseholdManager:
                 "deleted": deleted_reminders
             }
 
+    def peek_due_reminders(self, current_time: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        Read-only выборка наступивших (но ещё не обработанных) напоминаний.
+        Не изменяет флаги triggered, не сдвигает расписание и не записывает на диск.
+        """
+        with self._lock:
+            if current_time:
+                try:
+                    now_str = current_time.strip()
+                    datetime.strptime(now_str, "%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            return [
+                dict(r) for r in self.reminders
+                if not r.get("triggered") and r.get("remind_at", "") <= now_str
+            ]
+
+    def count_due_reminders(self, current_time: Optional[str] = None) -> int:
+        """
+        Read-only подсчёт наступивших (но ещё не обработанных) напоминаний.
+        Не изменяет флаги triggered, не сдвигает расписание и не записывает на диск.
+        """
+        return len(self.peek_due_reminders(current_time=current_time))
+
     def check_due_reminders(self, current_time: Optional[str] = None) -> Dict[str, Any]:
         """
         Проверяет, какие напоминания наступили относительно current_time (по умолчанию сейчас).
@@ -972,6 +1003,91 @@ class HouseholdManager:
                 "deleted_name": clean_name
             }
 
+    # =========================================================================
+    # 5. Расходы (Expenses)
+    # =========================================================================
+
+    def add_expense(self, amount: Union[float, int, str], category: str, note: str = "") -> Dict[str, Any]:
+        """Записывает расход с суммой, категорией и заметкой."""
+        try:
+            val = round(float(str(amount).replace(" ", "").replace(",", ".")), 2)
+        except (TypeError, ValueError):
+            return {"success": False, "error": "Сумма расхода должна быть числом."}
+        cat = str(category or "").strip().lower()[:50]
+        if not (0 < val <= 1_000_000_000) or not cat:
+            return {"success": False, "error": "Укажите положительную сумму и категорию расхода."}
+
+        with self._lock:
+            base_max = max((e.get("id", 0) for e in self.expenses), default=0)
+            next_id = max(self.counters.get("expense", 0), base_max) + 1
+            self.counters["expense"] = next_id
+            entry = {
+                "id": next_id,
+                "amount": val,
+                "category": cat,
+                "note": str(note or "").strip()[:200],
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            self.expenses.append(entry)
+            self._save()
+            return {
+                "success": True,
+                "expense": entry,
+                "message": f"Расход #{next_id} записан: {val:.2f} ({cat}).",
+            }
+
+    def show_expenses(self, period: str = "month") -> Dict[str, Any]:
+        """Возвращает сводку расходов за период: today, week, month, all."""
+        p = str(period or "month").strip().lower()
+        now = datetime.now()
+        if p in ("today", "сегодня", "день"):
+            cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            p_label = "сегодня"
+        elif p in ("week", "неделя"):
+            cutoff = now - timedelta(days=7)
+            p_label = "за неделю"
+        elif p in ("all", "все", "всё"):
+            cutoff = None
+            p_label = "за всё время"
+        else:
+            cutoff = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            p_label = "за месяц"
+
+        with self._lock:
+            by_cat: Dict[str, float] = {}
+            matched: List[Dict[str, Any]] = []
+            for e in self.expenses:
+                if cutoff is not None:
+                    try:
+                        dt = datetime.strptime(e.get("created_at", ""), "%Y-%m-%d %H:%M:%S")
+                        if dt < cutoff:
+                            continue
+                    except ValueError:
+                        pass
+                amt = float(e.get("amount", 0.0))
+                cat = str(e.get("category", "прочее"))
+                by_cat[cat] = round(by_cat.get(cat, 0.0) + amt, 2)
+                matched.append(dict(e))
+
+        total = round(sum(by_cat.values()), 2)
+        if not matched:
+            msg = f"Расходов {p_label} пока не записано."
+        else:
+            lines = [f"Расходы {p_label}: всего {total:.2f}:"]
+            for cat, s in sorted(by_cat.items(), key=lambda x: x[1], reverse=True):
+                lines.append(f"- {cat}: {s:.2f}")
+            msg = "\n".join(lines)
+
+        return {
+            "success": True,
+            "period": p,
+            "total": total,
+            "by_category": by_cat,
+            "count": len(matched),
+            "expenses": matched,
+            "message": msg,
+        }
+
 
 # =============================================================================
 # Синглтон и экспортируемые функции инструментов
@@ -1069,3 +1185,9 @@ def delete_list_item(list_name: str, item_id: Union[int, str]) -> Dict[str, Any]
 
 def delete_list(name: str) -> Dict[str, Any]:
     return get_household_manager().delete_list(name=name)
+
+def add_expense(amount: Union[float, int, str], category: str, note: str = "") -> Dict[str, Any]:
+    return get_household_manager().add_expense(amount=amount, category=category, note=note)
+
+def show_expenses(period: str = "month") -> Dict[str, Any]:
+    return get_household_manager().show_expenses(period=period)

@@ -21,6 +21,8 @@ class ChatView(BaseView):
         super().__init__(master, shell=shell, **kwargs)
         self.chat_text: tk.Text = None
         self.log_text: tk.Text = None
+        self.chips_frame: tk.Frame = None
+        self._suggestion_chips: List[Tuple[str, str]] = []
         self._local_chat_messages: List[Tuple[str, str, str]] = []
         self._local_log_messages: List[Tuple[str, str, str]] = []
         self._message_records: List[Dict[str, Any]] = []
@@ -96,6 +98,14 @@ class ChatView(BaseView):
         self.chat_text.tag_config("akakiy_body", foreground=self.FG_MAIN)
         self.chat_text.tag_config("artifact", foreground=self.ACCENT_CYAN, font=(self.MONO_FAMILY, 9))
         self.chat_text.tag_config("div", foreground=self.BORDER_COL)
+
+        # Панель быстрых кликабельных чипсов-подсказок под чатом
+        self.chips_frame = tk.Frame(left_chat, bg=self.BG_CARD)
+        self.chips_frame.pack(fill="x", padx=12, pady=(0, 10))
+        from ui.ux_extras import DEFAULT_SUGGESTION_CHIPS
+        if not self._suggestion_chips:
+            self._suggestion_chips = list(DEFAULT_SUGGESTION_CHIPS)
+        self.set_suggestions(self._suggestion_chips)
 
         # Правая колонка: Лог инструментов и процессов
         right_log = tk.Frame(chat_split, bg=self.BG_CARD, bd=1, relief="solid", width=380)
@@ -300,6 +310,37 @@ class ChatView(BaseView):
             return text_widget.get(f"{line_idx}.0", f"{line_idx}.end").strip()
         except Exception:
             return ""
+
+    def set_suggestions(self, chips: List[Tuple[str, str]]) -> None:
+        """Обновляет панель кликабельных подсказок внизу экрана чата."""
+        self._suggestion_chips = list(chips or [])
+        if not self.chips_frame or not self.chips_frame.winfo_exists():
+            return
+        for child in self.chips_frame.winfo_children():
+            child.destroy()
+        for label, prompt in self._suggestion_chips[:5]:
+            btn = tk.Button(
+                self.chips_frame,
+                text=label,
+                font=self.FONT_CAPTION,
+                fg=self.ACCENT_CYAN,
+                bg="#131c2e",
+                activeforeground=self.FG_WHITE,
+                activebackground=self.ACCENT_BLUE,
+                bd=0,
+                highlightthickness=1,
+                highlightbackground=self.BORDER_LIGHT,
+                padx=10,
+                pady=3,
+                cursor="hand2",
+                command=lambda p=prompt: self._on_chip_click(p),
+            )
+            btn.pack(side="left", padx=(0, 6))
+            _bind_hover(btn, "#131c2e", "#1e293b", self.ACCENT_CYAN, self.FG_WHITE)
+
+    def _on_chip_click(self, prompt: str) -> None:
+        if self.shell and callable(getattr(self.shell, "submit_command_text", None)):
+            self.shell.submit_command_text(prompt)
 
     def refresh(self) -> None:
         """Реактивное обновление ленты чата (контракт BaseView)."""
